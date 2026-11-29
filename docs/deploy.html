@@ -63,6 +63,8 @@ tr:nth-child(even) td{background:color-mix(in srgb,var(--tag-bg) 45%,transparent
 .scene{background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--accent2);
   border-radius:10px;padding:12px 18px;margin:16px 0}
 .scene b{color:var(--accent2)}
+.note{background:var(--tag-bg);border:1px solid var(--line);border-left:4px solid var(--accent2);
+  border-radius:10px;padding:10px 16px;margin:14px 0}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
 @media (max-width:960px){.grid2{grid-template-columns:1fr}}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 16px;margin:10px 0}
@@ -83,9 +85,11 @@ footer{border-top:1px solid var(--line);margin-top:80px;padding-top:20px;color:v
   <div class="sub">三套部署 · 三套按功能划分的命令演示</div>
   <h2>第一部分 · 部署方法</h2>
   <ol>
+    <li><a href="#s10">1.0 部署前预检（三套部署共用）</a></li>
     <li><a href="#s11">1.1 本机部署（四进程同机）</a></li>
     <li><a href="#s12">1.2 SQLite 分布式部署</a></li>
     <li><a href="#s13">1.3 PostgreSQL 分布式部署</a></li>
+    <li><a href="#s13t">1.3b treedb 分布式部署（实验性）</a></li>
     <li><a href="#s14">1.4 存量存储根升级（v1 扁平 → 一树一目录，本版报 v3）</a></li>
     <li><a href="#s15">1.5 多 meta-server 分片（正交变体）</a></li>
   </ol>
@@ -138,6 +142,22 @@ footer{border-top:1px solid var(--line);margin-top:80px;padding-top:20px;color:v
 <section id="p1">
 <h2 class="part">第一部分 · 三套部署方法</h2>
 <p>三套部署的差别，一句话说清：<b>本机部署</b>把引导服务与两个服务、挂载都放在同一台机器上（地址写 <code>127.0.0.1</code>），四进程起步；<b>SQLite 分布式</b>把存储与元数据拆到一台存储机的两个中心服务（data-server + meta-server），客户机远程挂载、本地什么都不落；<b>PG 分布式</b>只改 meta-server 一处——把元数据从本地 SQLite 文件换成 PostgreSQL 库，客户机挂载命令一字不差。三套共用<b>同一个挂载命令形态</b>：挂载只把 <code>--manager</code> 指向部署的引导服务，元数据/数据两个坐标都由它签发的 roster 解析——手敲 <code>--meta-server</code>/<code>--data-servers</code> 直连已从 <code>mount</code> 移除，没有 manager 引导就非零退出，「只给一个目录就挂上」的形态更不存在。</p>
+
+<h3 id="s10">1.0 部署前预检（三套部署共用，每台节点跑一遍）</h3>
+<div class="scene">
+  三套部署在<b>装什么</b>上只有一个答案：<b>一个 <code>grovefs</code> 二进制</b>——SQLite 静态链在里面，客户机除了 <code>fusermount</code> 没有额外依赖。差别只在元数据落哪、谁起服务，所以预检也只有一轮：内核、FUSE 助手、fd 预算、端口、token、数据盘。
+</div>
+<pre><code><span class="cmt"># 每台节点都跑（构建机另需 Rust 工具链 edition 2021；不需要 pkg-config，也不需要 libfuse 开发包）</span>
+uname -r                                   <span class="cmt"># 期望 &gt;= 4.5：多线程派发靠 FUSE_DEV_IOC_CLONE；低于它 mount 退回单工作线程并回显一行提示，读写照常</span>
+ls -l /dev/fuse                            <span class="cmt"># 存在且当前用户可读写；非 root 的挂载与卸载都走那个 setuid 助手</span>
+which fusermount fusermount3 || true       <span class="cmt"># 至少命中一个（有 CAP_SYS_ADMIN 时直连 mount(2)，不需要助手）</span>
+ulimit -n                                  <span class="cmt"># 手工起服务/挂载才读得到：期望 &gt;= 65535（交给 systemd 就写 LimitNOFILE，见 2.2.1）</span>
+$G --help | head -3                        <span class="cmt"># 二进制可跑、子命令齐全；三台机器必须同一版本（握手强制校验能力字节）</span>
+ss -lntp | grep -E '50055|50100|50110' || true   <span class="cmt"># 三个端口空着：引导 50055 / 数据 50100 / 元数据 50110（PG 另占 5432，治理口演示用 50130）</span>
+TOK=$(head -c 24 /dev/urandom | base64)    <span class="cmt"># 存储机与每台客户机同一个值；生产写法是 root-only 的 env 文件，不进命令行（ps 全机可见）</span>
+df -h /data/cluster                        <span class="cmt"># 数据根要有真实容量：字节全落在它的 blocks/ 下，不要把数据根建在 tmpfs 上</span></code></pre>
+<div class="warn"><b>两件事现在不做，之后会以更难查的方式回来</b>：① <b>防火墙</b>——这三个端口只对内网网段放行，绝不对公网开。ufw：<code>sudo ufw allow from 10.0.0.0/24 to any port 50100:50110 proto tcp</code>（跑挂载引导就多开一个 50055；治理口 50130 与网页网关 8787 同样只对内网或本机）。firewalld 同效：<code>sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="10.0.0.0/24" port protocol="tcp" port="50100-50110" accept'</code> 之后 <code>sudo firewall-cmd --reload</code>。② <b>fd 预算</b>——systemd 单元不带 <code>LimitNOFILE=65535</code> 时用的是 <code>DefaultLimitNOFILE</code>（<b>1024</b>），万级小文件批量拷入会让 <code>data-server</code> 回 <code>EMFILE (Too many open files)</code>；本页 2.2.1 与 2.3.2 的每个单元都带着这一行，验证手段是 <code>cat /proc/&lt;pid&gt;/limits</code> 里的 <code>Max open files</code>。抬它同时抬了服务端对象句柄缓存的上限（约为软限的 3/4），所以对象数增长不再积累占用 fd。</div>
+<div class="ok">预检通过判据：<code>uname -r</code> 不低于 4.5、<code>/dev/fuse</code> 当前用户可读写、两个 fusermount 至少命中一个、三条端口查询无输出、token 已生成并准备写进 <code>chmod 600</code> 的 <code>/etc/grovefs/grovefs.env</code>。两条最常见的失败：<code>/dev/fuse</code> 不存在或不可读写——该内核或容器没有 fuse 支持，先解决模块与设备权限（或以带 <code>CAP_SYS_ADMIN</code> 的身份直连 <code>mount(2)</code>）；非 root 挂载报 <code>Permission denied</code>——确认对 <code>/dev/fuse</code> 有读写权，或用 <code>sudo</code>（<a href="docs.html#quick">docs.html §2</a> 的新手卡点同一条）。内核低于 4.5 <b>不算失败</b>：挂载退回单工作线程并回显一行提示，功能不变，只是不并行。</div>
 
 <h3 id="s11">1.1 本机部署（四进程同机，最小集群）</h3>
 <div class="scene">
@@ -262,6 +282,8 @@ $G --home /srv/mgr manager define --name prod --meta 10.0.0.5:50110,10.0.0.4:501
 $G mount --view team -m /mnt/team --manager 10.0.0.5:50055 --deployment prod --roster-key-file /etc/grovefs/roster.key</code></pre>
 <p class="cmt">默认异步复制 RPO≈500ms（极端故障丢最后半秒内的写）；加 <code>--sync-repl</code> 把 RPO 降到 0（写返回前等备落盘 ACK）；加 <code>--witness &lt;data-server 仲裁者列表&gt;</code>（推荐奇数个）获得真 fencing：组不成多数派租约时冻结写而非双写。诚实边界：严格两节点不配 witness 时无法防脑裂，这是 CAP 硬边界。</p>
 
+<div class="ok">HA 验收（逐拍走一遍）：① 客户机挂着 <code>/mnt/team</code> 时停主：<code>ssh node1 systemctl stop grove-meta-server</code>；② 看备侧日志 <code>journalctl -u grove-meta-server -n 5</code>，应出现 <code>meta HA: promoted to primary at epoch N</code>——提升门限 <code>PROMOTE_TIMEOUT</code> 是 3s，所以三五秒内必见；③ 客户机继续写：从停主到新主可用这段<b>窗口内</b>，在途或首次写可能失败（实测 <code>EIO</code>，经服务端门禁的路径还会见 <code>EROFS</code>/<code>EPERM</code>，且同一操作有时 <code>rc=0</code>，是状态相关的），调用方要对该窗口的首次写做应用级重试（重试前先确认上一次没落盘），「写不中断」只对切换完成后的新主成立；④ 旧主回来：<code>systemctl start grove-meta-server</code>，它的复制线程看见更高 epoch 后自动降级，日志 <code>meta HA: demoted to standby (peer epoch N)</code>——两侧都自称主就立即停写排查；⑤ 配了 <code>--witness</code> 时另有两笔可查：日志 <code>meta HA: registered fencing epoch N at witness quorum (q/M arbiters)</code>，且每个仲裁者把 token 持久到 <code>&lt;root&gt;/.fence_token</code>、<b>重启不清零</b>（因此「换 epoch 重来」必须所有 data-server 同时换新，否则残留 token 会挡写——那是 fail-safe，不是损坏）。RPO 两档：默认异步复制 ≈500ms，<code>--sync-repl</code> 降到 0，备侧不可达或 ACK 超时则该笔写诚实降级回 async 并打 <code>meta sync-repl: … degraded to async for this op</code>。逐拍机制、被 fence 的写帧与回归段号见 USAGE §11.8 与 §12.1。</div>
+
 <h4>可选扩展 B：多 data-server 条带（聚合容量）</h4>
 <pre><code><span class="cmt"># 让 node0（10.0.0.4）也跑一台 data-server，配稳定成员 id（消除列表顺序隐患）</span>
 $G data-server --listen 0.0.0.0:50100 --data-dir /data/cluster2 --member-id 2 --token "$TOK"
@@ -353,7 +375,72 @@ $G mount --view team -m /mnt/team --manager 10.0.0.5:50055 --deployment prod --r
   <tr><td>控制面落点</td><td>各基视图目录的 <code>.layout</code>（nested 默认；flat 在 <code>meta/views/</code>）、<code>meta/_control/api_keys.db</code> 本地文件</td><td>全部在 <code>grovefs_control</code>，任意可达节点带同一 <code>--meta-store</code> 即可治理，无本地文件要同步</td></tr>
   <tr><td>独有命令</td><td>离线 <code>gc</code> 扫本机 blocks、原生 HA</td><td>无（同名命令不同壳：--meta-dir 换 --meta-store）</td></tr>
 </table>
-<div class="note"><b>第三种后端：treedb（实验性，需 <code>--features treedb</code> 构建）</b>。它不改变本页的三套演示，但选型时要把它算进去，因为它的<b>落点是混合的</b>：树进引擎（一棵新树落在<b>最闲的可写实例</b>上——副本与答不上来的地址不当候选，判据见 <code>docs/adr/0004-treedb-load-aware-placement.md</code>；fork 的新树仍种在<b>基所在那个实例</b>上），而控制面——lens / 别名 / fork 定义、apikey、网页账号与审计——留在服务端本地 <code>--meta-dir</code> 的 <code>meta/_control/</code>，<b>不进引擎</b>。寻址旋钮同为 <code>--meta-store treedb://host:port[,host:port]</code>，但只有 <code>meta-server</code> 驱动引擎：离线 <code>view</code>/<code>mcp</code>/<code>refs</code>/<code>gc</code> 带上这个 URI 会被当场拒，所以这一档的治理一律走 <code>--control-server H:P --api-key '&lt;id&gt;:&lt;secret&gt;'</code>（2.4 的治理口形状）。目录零拷贝 <code>grovefs import --meta-store treedb://… --source DIR</code> 可跑：节点经引擎的 POSIX 元数据 ops 入库，字节仍硬链进执行机的 <code>--data-dir/blocks/</code>。这一档没有实例注册表与放置概念（逗号列表就是全部，<code>--pg-instance</code> / <code>view move</code> 属 PG），也拒绝 <code>--role standby / --peer / --witness</code>，且经治理口跑的 <code>view export</code>/<code>view import</code>、<code>gc</code>、<code>refs rebuild</code> 各引原文拒绝；该档建出来的 fork 树在引擎里、<code>view list</code> 列得出，但 <code>M_OPEN</code> 仍按本地文件树判定 fork 名，所以它现在挂不上。逐档存储分布与完整路径见 <a href="docs.html#case-backend-paths">docs.html §6.9</a> 与 <a href="docs.html#vg-shape">§8.3</a>。</div>
+<div class="note"><b>第三种后端：treedb（实验性，需 <code>--features treedb</code> 构建）</b>。它不改变本页 1.1–1.3 三套演示的命令形状（部署腿见下面的 1.3b），但选型时要把它算进去，因为它的<b>落点是混合的</b>：树进引擎（一棵新树落在<b>最闲的可写实例</b>上——副本与答不上来的地址不当候选，判据见 <code>docs/adr/0004-treedb-load-aware-placement.md</code>；fork 的新树仍种在<b>基所在那个实例</b>上），而控制面——lens / 别名 / fork 定义、apikey、网页账号与审计——留在服务端本地 <code>--meta-dir</code> 的 <code>meta/_control/</code>，<b>不进引擎</b>。寻址旋钮同为 <code>--meta-store treedb://host:port[,host:port]</code>，但只有 <code>meta-server</code> 驱动引擎：离线 <code>view</code>/<code>mcp</code>/<code>refs</code> 带上这个 URI 会被当场拒（<code>gc</code> 没有 <code>--meta-store</code> 这个 flag，它的后端来自 <code>GROVEFS_META_STORE</code>，指成 treedb URI 同样点名拒），所以这一档的治理一律走 <code>--control-server H:P --api-key '&lt;id&gt;:&lt;secret&gt;'</code>（2.4 的治理口形状）。目录零拷贝 <code>grovefs import --meta-store treedb://… --source DIR</code> 可跑：节点经引擎的 POSIX 元数据 ops 入库，字节仍硬链进执行机的 <code>--data-dir/blocks/</code>。这一档<b>有实例注册表</b>（<code>&lt;meta-dir&gt;/treedb_instances.conf</code>，每行 <code>name = host:port</code>，网页控制台的 <b>Storage</b> 页 <code>storage.*</code> 由 admin 增删改，启动时把 <code>--meta-store</code> 的 serving 地址收养进来、其余行只是台账），但<b>没有放置表</b>——新树只在 <code>--meta-store</code> 那组地址里挑最闲的可写引擎，<code>--pg-instance</code> / <code>view move</code> 属 PG，也拒绝 <code>--role standby / --peer / --witness</code>，且经治理口跑的 <code>view export</code>/<code>view import</code>、<code>gc</code>、<code>refs rebuild</code> 各引原文拒绝；该档建出来的 fork 树在引擎里、<code>view list</code> 列得出，<code>M_OPEN</code> 在这一档也把 fork 名交给引擎逐台问（<code>physical_tree_exists</code> 的 treedb 分支走 <code>find_tree_home</code>），所以它挂得上，挂上后结构写放行、内容写 <code>EROFS</code>——本机实跑 <code>forked view 'lab' from base 'tbhome': 1 entries, 1 shared object</code> 之后 <code>mount --view lab</code> 看得见 fork 那一刻的条目。逐档存储分布与完整路径见 <a href="docs.html#case-backend-paths">docs.html §6.9</a> 与 <a href="docs.html#vg-shape">§8.3</a>。</div>
+
+<h3 id="s13t">1.3b treedb 作为后端的分布式部署（实验性）</h3>
+<div class="scene">
+  <b>示例环境</b>：机器拓扑与端口分配全部沿用 1.2——<b>node1</b>（10.0.0.5）跑 manager + data-server + meta-server，<b>node2</b>／<b>node3</b> 是客户机；treedb 引擎装在 node1 上（单独放一台也可以，只要 meta-server 连得到它）。与另两档唯一多出来的一步是<b>构建</b>：treedb 后端是 feature 门，默认二进制不认这个 URI。<br>
+  这一档的治理面必须过服务端：<code>--control-listen</code> 开的治理口不是可选件，因为离线的 <code>view</code>／<code>refs</code>／<code>mcp</code> 都不驱动引擎。
+</div>
+<pre><code>  ┌───────────────── node1 (10.0.0.5) ──────────────────┐
+  │  treedb-server :50200 → /data/treedb/                │  ← 一视图一棵物理树，在引擎内部
+  │  data-server   :50100 → /data/cluster/blocks/        │  ← 字节仍在本地数据盘
+  │  meta-server   :50110（--meta-store treedb://…）      │  ← 权威树在引擎
+  │    ├ /srv/meta/treedb_instances.conf   ← 实例注册表   │
+  │    ├ /srv/meta/meta/_control/  ← 定义/apikey/账号/审计 │
+  │    └ 治理口 :50130（--control-listen，只收 admin 域 key）│
+  └──────────────┬───────────────────┬───────────────────┘
+        ┌────────┴──────┐  ┌─────────┴───────┐
+        │ node2 10.0.0.6│  │ node3 10.0.0.7  │  ← 客户机命令与 SQLite 档一字不差
+        └───────────────┘  └─────────────────┘</code></pre>
+<p>treedb 档的本质：<b>把权威树交给一个独立进程的存储服务</b>，控制面（视图定义、apikey、网页账号与审计）仍留在 meta-server 所在机器的 <code>--meta-dir</code> 里。所以它既不是「全进引擎」也不是「全在本地」——备份要拷两处（见下面的 warn）。什么时候考虑它：想让元数据落在一个自带 WAL 与快照的引擎里，而不是塞进 SQL 库或单文件 SQLite；代价是这一档 GroveFS 原生 HA 与服务端搬迁都不成立。下面的命令形态与引号里的回显来自本机当轮实跑（单实例，引擎 60751、meta 49963、治理 36355、data 41381、manager 34275）。</p>
+
+<h4>部署步骤</h4>
+<pre><code><span class="cmt"># ===== ① 构建：treedb 是 feature 门，默认构建不编进来 =====</span>
+cargo build --release --features treedb
+<span class="cmt"># 默认二进制吃 treedb URI 会当场拒：not a --meta-store scheme this build serves</span>
+
+<span class="cmt"># ===== ② node1 上起引擎（独立进程、自己的目录与端口）=====</span>
+treedb-server --dir /data/treedb --listen 0.0.0.0:50200 --pid-file /var/run/treedb.pid
+
+<span class="cmt"># ===== ③ node1 上起三个服务（manager 引导与后端无关，照 1.2）=====</span>
+mkdir -p /srv/meta   <span class="cmt"># --meta-dir 得先存在，否则启动即报 cannot write /srv/meta/treedb_instances.conf.tmp</span>
+TOK=$(head -c 24 /dev/urandom | base64)
+$G --home /srv/mgr manager define --name prod --meta 10.0.0.5:50110 --data 10.0.0.5:50100
+$G --home /srv/mgr manager serve --listen 0.0.0.0:50055 &amp;
+$G data-server --listen 0.0.0.0:50100 --data-dir /data/cluster --token "$TOK" \
+     --advertise-addr 10.0.0.5:50100 --register-with 10.0.0.5:50055 --join-key-file /srv/mgr/manager/join.key --deployment prod
+$G meta-server --listen 0.0.0.0:50110 --meta-dir /srv/meta --token "$TOK" \
+   --control-listen 127.0.0.1:50130 --meta-store treedb://10.0.0.5:50200 \
+     --advertise-addr 10.0.0.5:50110 --register-with 10.0.0.5:50055 --join-key-file /srv/mgr/manager/join.key --deployment prod
+<span class="cmt"># 多实例：把 --meta-store 写成逗号列表 treedb://h1:p,h2:p，新树落最闲的可写引擎</span>
+
+<span class="cmt"># ===== ④ 铸一把 admin 域 key（治理口只认它；本地跑，不需要 URI）=====</span>
+$G apikey --meta-dir /srv/meta create --label root-box --for admin --owner root
+<span class="cmt"># 明文 key 只在创建这一回打出来（&lt;id&gt;:&lt;secret&gt;），之后用 apikey secret --id 取回</span>
+
+<span class="cmt"># ===== ⑤ 建视图 / fork / 列视图：走治理口，形状就是 2.4 的治理命令 =====</span>
+K='&lt;id&gt;:&lt;secret&gt;'
+$G view --control-server 127.0.0.1:50130 --api-key "$K" create --view tbhome
+$G view --control-server 127.0.0.1:50130 --api-key "$K" fork --name lab --base tbhome
+$G view --control-server 127.0.0.1:50130 --api-key "$K" list
+
+<span class="cmt"># ===== ⑥ 存量目录零拷贝入库：这一档 import 认 --meta-store（view/refs/mcp 不认）=====</span>
+$G import --meta-dir /srv/meta --meta-store treedb://10.0.0.5:50200 --source /data/seed --view imported1
+
+<span class="cmt"># ===== 客户机：与 SQLite 后端一字不差（线协议不变，坐标只从 manager 解析）=====</span>
+$G mount --view tbhome -m /mnt/team --manager 10.0.0.5:50055 --deployment prod --roster-key-file /etc/grovefs/roster.key</code></pre>
+
+<div class="ok"><b>验收判据</b>（引号内是当轮实跑的逐字回显）：<br>
+① 引擎起来了：<code>treedb-server pid=… listen=127.0.0.1:60751 dir=… protocol=9 durability=group backlog=4096 max_conn=unlimited workers=8 auth=off secure=n/a (no key) archive=off</code>；<br>
+② meta-server 认了后端并<b>收养出注册表</b>：<code>meta-server: treedb registry &lt;meta-dir&gt;/treedb_instances.conf seeded with the serving address(es) (treedb is EXPERIMENTAL — control plane stays in local SQLite, no server-side move yet)</code>，紧跟 <code>meta-server: metadata backend treedb — one tree per view in a treedb server (a comma-list --meta-store places new trees on the least-loaded writable instance, existing ones resolve by engine listing); &lt;base&gt; holds definitions and keys only</code>；<br>
+③ 建树落进引擎：治理口回显 <code>+ created BASE view 'tbhome' in treedb on instance 'primary' at 127.0.0.1:60751 (via 127.0.0.1:36355)</code>，<code>&lt;meta-dir&gt;/treedb_instances.conf</code> 里出现 <code>primary = 10.0.0.5:50200</code>（头注释写明这行由网页控制台 Storage 页维护、其余行只是台账），而 <code>&lt;meta-dir&gt;/meta/</code> 下<b>没有</b>按视图铺开的 <code>&lt;视图&gt;.db</code>，只有 <code>_control/api_keys.db</code> 与 <code>_control/web_accounts.db</code>；<br>
+④ <code>view list</code> 逐行点名后端：<code>base view 'tbhome' -&gt; tree inside the treedb engine (read-write; deletes free a shared object only when no view holds it)</code>、<code>fork 'lab' of base 'tbhome' (independent tree: structure writable, content refused EROFS; deletes touch only this view)</code>；<br>
+⑤ 挂载判据与 1.2 完全同一条（<code>+ mounted view 'tbhome' at …</code> 加上 <code>grovefs FUSE caps granted:</code> 那行），写进去的字节进 data-server 的 <code>blocks/</code>；而 <code>ls /data/treedb</code> 只有 <code>.lock</code> 与 <code>treedb.wal</code>——树在引擎内部，不按视图铺文件。</div>
+
+<div class="warn"><b>四件事先知道</b>：① <b>治理面只能过服务端</b>——离线 <code>view</code>／<code>refs</code>／<code>mcp</code> 带 treedb URI 会点名拒（<code>error: grovefs view does not drive --meta-store treedb://…: only `grovefs meta-server --meta-store treedb://host:port` (an EXPERIMENTAL `--features treedb` build) serves that engine, so manage its views through it (`--meta-server &lt;host:port&gt;`)</code>）；<code>gc</code> 没有 <code>--meta-store</code> 这个 flag，它的后端来自 <code>GROVEFS_META_STORE</code>，指成 treedb 拿到同一句点名拒绝。② <b>HA 与服务端搬迁都不成立</b>——<code>--meta-store treedb://</code> 与 <code>--role standby / --peer / --witness</code> 互斥，同时给启动即失败（<code>… cannot be combined with --role standby / --peer / --witness: GroveFS-native HA snapshot shipping is SQLite-only</code>）；<code>view move</code> 与 <code>--pg-instance</code> 属 PG，这一档只有「新树落最闲实例」的落位，没有放置表。③ <b>备份要拷两样</b>——引擎目录（<code>treedb snapshot</code>，或 <code>treedb-backup --primary 127.0.0.1:50200 --out /backup/tb</code>）加上整个 <code>--meta-dir</code>（定义、apikey、网页账号、审计都在里面），只拷一边都恢复不回来；<code>view export</code>／<code>view import</code> 在这一档被拒：<code>error: view export/import is not implemented for a treedb store — treedb snapshots its own directory (`treedb snapshot`), which is the durable dump of these trees</code>。④ <b>锁不服务</b>——服务端 <code>lock_op</code> 直接回 <code>EPERM</code>（<code>treedb locks are per-inode, not per byte-range; POSIX record locks are not served here</code>），实跑在挂载点上 <code>flock</code> 与 <code>fcntl</code> 记录锁都落成 <code>EIO</code>；依赖文件锁的负载请选 SQLite／PG 两档。systemd unit 与 <code>LimitNOFILE</code> 沿用 2.2.5 的形状（treedb-server 自己也起一条，端口一并进 1.0 的防火墙白名单）。逐档落点路径见 <a href="docs.html#case-backend-paths">docs.html §6.9</a> 与 <a href="docs.html#vg-shape">§8.3</a>，落位判据见 <code>docs/adr/0004-treedb-load-aware-placement.md</code>，寻址身份见 <code>docs/adr/0003-treedb-address-identity.md</code>。</div>
+
+<div class="note"><b>这一档能挂上 fork，语义与另两档同一条</b>：<code>view fork</code> 之后（<code>forked view 'lab' from base 'tbhome': 1 entries, 1 shared object</code>）<code>mount --view lab</code> 照常挂上，看得见 fork 那一刻的条目；往里写内容回 <code>EROFS</code>，<code>mkdir</code>／<code>rm</code> 放行，删掉名字后基视图里那份仍在、<code>blocks/</code> 里的对象计数不变（共享字节的释放由引擎的跨视图账本判定）。被拒的只有 <code>view graft</code>——它从一个<b>本地 SQLite 视图</b>抄名字：<code>error: no source tree &lt;meta-dir&gt;/meta/tbhome/tbhome.db — a graft copies names out of a LOCAL SQLite view</code>。</div>
 
 <h3 id="s14">1.4 存量存储根升级：v1 扁平 → 一树一目录（本版报 v3）</h3>
 <p>本版 GroveFS 报的元数据布局是 <b>v3</b>：在 v2 的「每棵物理视图树自成一个目录 <code>meta/&lt;视图名&gt;/&lt;视图名&gt;.db</code>、控制面集中到 <code>meta/_control/</code>」之上，加了一层<b>家族归属摆放</b>——基视图<b>新建</b>的 fork/派生/别名默认落进基视图自己的目录（<code>nested</code>；<code>flat</code> 才集中到 <code>meta/views/*.layout</code>）。<b>本节要把老的 v1 扁平形态迁到的，是这层摆放底下的每树一目录形态</b>：<code>migrate</code> 只重组已有的扁平树，不移动任何已是家族成员的文件（详见 §13.1）。<b>目录名就是类型</b>，<code>ls meta/</code> 列出的就是树（1.1 的存储根图就是这个形态）。老的 <b>v1 扁平</b>形态（<code>meta/</code> 下平铺 <code>team.db</code>/<code>refs.db</code>）<b>没有命令读它</b>：换新二进制后，任何要读视图树的命令都会拒绝并指名迁移动词。</p>
@@ -663,6 +750,7 @@ Description=GroveFS data-server
 After=local-fs.target
 [Service]
 EnvironmentFile=/etc/grovefs/grovefs.env
+LimitNOFILE=65535
 ExecStart=/usr/local/bin/grovefs data-server --listen 0.0.0.0:50100 --data-dir /data/cluster --token ${GROVE_TOKEN}
 Restart=on-failure
 RestartSec=2
@@ -674,6 +762,7 @@ Description=GroveFS meta-server
 After=local-fs.target
 [Service]
 EnvironmentFile=/etc/grovefs/grovefs.env
+LimitNOFILE=65535
 ExecStart=/usr/local/bin/grovefs meta-server --meta-dir /data/cluster --listen 0.0.0.0:50110 --token ${GROVE_TOKEN}
 Restart=on-failure
 RestartSec=2
@@ -824,6 +913,7 @@ After=network-online.target
 Wants=network-online.target
 [Service]
 EnvironmentFile=/etc/grovefs/grovefs.env
+LimitNOFILE=65535
 ExecStartPre=-/usr/bin/fusermount -u /mnt/%i
 ExecStart=/usr/local/bin/grovefs mount --view %i --foreground \
      --manager 10.0.0.5:50055 --deployment prod --roster-key-file /etc/grovefs/roster.key \
@@ -893,6 +983,7 @@ After=network-online.target
 Wants=network-online.target
 [Service]
 EnvironmentFile=/etc/grovefs/meta.env
+LimitNOFILE=65535
 ExecStart=/usr/local/bin/grovefs meta-server --listen 0.0.0.0:50110 \
           --meta-store ${GROVEFS_META_STORE} --token ${GROVEFS_TOKEN}
 Restart=on-failure

@@ -143,6 +143,15 @@ The long commands you type over and over can be slimmed down wholesale. The prec
 | `GROVEFS_META_WORKERS` | — (internal tuning, `meta-server`) | The worker count of **each plane separately** (mount and control get their own pool) = the ceiling on backend calls in flight at once; default 8, valid 1–1024 (unparseable or out of range behaves like unset). Each port also runs 2 epoll loops that only frame traffic and never serve a request, so this number does not depend on how many connections are open. The startup banner prints the shape actually in use. **More is not automatically better**: when the concurrency lands on one store, the default 8 measured about 7x faster than 32 (128 connections on one view: 8.845 vs 64.505 µs/req) — the extra workers only lengthen the queue on that store's locks; derivation and data in `docs/adr/0009-epoll-frame-isolation.md` §4 (4)(5) |
 | `GROVEFS_META_THREADS` | — (internal tuning, `meta-server`) | `1` puts both planes back on the thread-per-connection shape — the A/B escape hatch on one host, and the shape every non-Linux build uses. Any other value behaves like unset. Both directions are measured: at low concurrency with one view per connection the thread plane is 1.5–2.8x faster; once the concurrency widens and lands on the same store it is 10.6–18.2x slower (128 connections on one view: 160.871 vs 8.845 µs/req), and a real mount shows the same shape (one 12,288-entry tree, 48-way hot scan: 0.032 s vs 2.552 s), see `docs/adr/0009-epoll-frame-isolation.md` §4 (4)(5) |
 | `GROVEFS_GATEWAY_CTL_PIN` | — (`grovefs web` only) | The connection shape between the gateway and the governance port. By default (unset, or any value but `0`) the gateway uses a **resident control-connection pool**: one socket pinned to the admin credential, which removes the per-op TCP connect and the two queries of an authentication; `0` puts it back on one connection per request. The knob exists because it lets the A/B be run **inside one deployment on one binary**, and because an operator needs a kill switch that isn't a recompile. Measured (four-machine PG tier, both arms interleaved on one host): serial p50 −19…−43% and server CPU/op −10…−50%; concurrency only pays for real at P=16/32 (+18%/+25%, P=32 p50 26ms vs 83ms), while the P≤8 deltas sit inside the run-to-run spread. Both arms write the same number of audit rows and answer ops byte-for-byte identically (§3.5.2) |
+| `GROVEFS_CONTROL_PLANE` | `meta-server --control-plane` | The shared control-plane address of a shard ring (a PostgreSQL connection string). The three sharding flags each have an env slot precisely so a declaration can be made once and differ per machine: a fleet puts THIS one in a **shared systemd unit drop-in** and gives every instance only its own `--shard-id` on the command line (§5.6) |
+| `GROVEFS_SHARD_RING` | `meta-server --shard-ring` | The ring text `m1=HOST:PORT,m2=HOST:PORT` — byte-for-byte identical on every instance, and the addresses it stores are each instance's `--listen` (the mount port), not its `--control-listen` (§5.6) |
+| `GROVEFS_SHARD_ID` | `meta-server --shard-id` | This process's name in the ring; the placement table uses it to decide "this tree is mine to serve", and the startup banner's `this instance is 'm1'` reports exactly this (§5.6) |
+| `GROVEFS_SHARD_SWEEP_SECS` | `meta-server --shard-sweep-secs` | How often a demoted instance re-reads the placement table, default 5. It IS the length of the window in which two instances can both hold a tree that has moved away; `0` is refused at startup (§5.6) |
+| `GROVEFS_TREEDB_CONNS` | — (internal tuning, `--features treedb` tier) | Connections opened per engine tree: default `4`, valid 1–64 (out of range or unparseable behaves like unset). It is fixed when the tree is opened — no burst growth, no idle shrink — because that tier has no pool concept like PG's |
+| `GROVEFS_XFER_CHUNK` | — (internal tuning, remote-governance transfer) | Payload of one transfer message while `view export`/`view import` travel over the governance port: default 4 MiB, clamped to 1 MiB..64 MiB. The server clamps to the same ceiling, so a client asking for more gets no more. Two reasons to lower it: a tight link budget, or forcing the multi-chunk path (a 60 B and a 4 MiB window return the same rows — pinned by the `xfer` suite) |
+| `GROVEFS_LOCK_LEASE_SECS` | — (internal tuning) | Lease seconds for distributed advisory locks, default 15 (`LOCK_LEASE_SECS` in `src/meta.rs`). A live holder renews every `lease/3` and never reaches the deadline, so this only backstops "the daemon itself died and `release` never ran" — a stuck lock clears after at most one lease. Cached on first read, so a change needs a restart |
+| `GROVEFS_ASCII` | — (CLI output) | Non-empty and not `0`: the CLI's box drawing and check marks fall back to plain ASCII, the same shape a non-UTF-8 locale gets (redirected output already takes that path). Colour is NOT its business — that channel is `NO_COLOR`/`CLICOLOR=0`/`TERM=dumb`/`FORCE_COLOR` |
+| `GROVEFS_COLUMNS` | — (CLI output) | Forces the CLI's wrap width in cells (below 20 counts as unset). Otherwise: `COLUMNS`, then a terminal ioctl; piped or redirected output is treated as unbounded and never wrapped — which is what makes §5.6's acceptance item ⑪ ("a governance reply read back through a pipe must be ONE line") hold |
 
 On top of the env vars above, grovefs also **auto-loads a `KEY=VALUE` config file** at startup to fill any variable not yet set — so you don't even have to export each time:
 
@@ -542,7 +551,7 @@ Judged in order, stop at the first hit:
 1. **Writing data does not create a base view.** New trees can only be made with `view create` (or built in passing by `import`); a mount that finds no DB is refused outright and no empty tree is created.
 2. **A derived view is read-only and is not a permission boundary.** Anyone who can mount the base name still sees the whole tree; use independent views + token/API key for isolation, don't rely on "hiding a few directories".
 3. **An alias locks the real name.** While the alias exists, `mount --view R` is refused; new mounts use the alias. After deleting the alias the real name becomes mountable again (new mounts only). One real view can have only one alias at a time, rotate it with `--retire` in one command.
-4. **A fork copies only directories, not bytes.** Content writes return `EROFS`; deleting the fork doesn't affect the base tree; files added to the base later don't automatically appear in the fork; all three backends can fork and it's the same verb in each (the store-holding process does the copy: SQLite copies file rows, PG across schemas, treedb as an engine-side tree copy on the instance that already holds the base; each commits by budget — one transaction if it fits, otherwise automatic batching); on the treedb tier that fork tree is created, listed by `view list` and dropped by `view rm`, but `M_OPEN` still resolves a fork name against the local file store, so a treedb fork does not mount (§15.9).
+4. **A fork copies only directories, not bytes.** Content writes return `EROFS`; deleting the fork doesn't affect the base tree; files added to the base later don't automatically appear in the fork; all three backends can fork and it's the same verb in each (the store-holding process does the copy: SQLite copies file rows, PG across schemas, treedb as an engine-side tree copy on the instance that already holds the base; each commits by budget — one transaction if it fits, otherwise automatic batching); on the treedb tier that fork tree is created, listed by `view list` and dropped by `view rm`, and `M_OPEN` asks the engine there too (`physical_tree_exists` takes the `find_tree_home` branch), so it mounts — and once mounted it carries the same contract as the other two tiers: structure writes admitted, content writes `EROFS`, deletes never touching the base (§15.9).
 5. **`--layout` (a client lens) and the server's named `.layout` definitions (nested `meta/<base>/….layout`; flat `meta/views/*.layout`) are different things, and they stack.** The former affects only this mount — the client wraps it around the **already resolved** tree — and is writable; the latter is a server-named definition, read-only. Measured on one copy of the data: mounting `lens_docsonly` (definition `only /docs`) shows `docs/{a.md,keep.md}`; adding `--layout` (rule `hide /docs/keep.md`) makes both layers take effect at once — `docs/{a.md}`, still read-only — with the mount log printing two lines back to back (`derived view 'lens_docsonly' over base 'team': read-only lens` + `layout overlay client.rules: 1 hide, 0 only, 0 reloc rule(s)`). To let the client decide alone, mount the base name with `--layout` (measured: root lists `data docs photos`, writable).
 6. **Bytes are truly reclaimed only when the ledger hits zero.** Deleting a derived/alias removes only the definition; deleting a fork removes only its own tree; deleting a name in any view frees the object only once no other view holds it in `refs.db`.
 7. **`view define` may precede the base tree.** It warns base tree missing; it's enforced only at mount. `view create` first, then define, saves one round of troubleshooting.
@@ -711,6 +720,8 @@ When the server already has a batch of ready data (e.g. `/data/legacy`) that cli
 | `grovefs import ... --prefix P` | P = target dir in the view (e.g. `/legacy`) | mirrors under the given prefix, `P` created automatically if absent |
 | `grovefs import ... --meta-dir D [--data-dir R]` | D = meta root, R = storage root (default D) | under a meta-server deployment, run on the **storage machine**, writing directly into that deployment's authoritative SQLite tree `meta/V/V.db` and `R/blocks/`; already-mounted clients converge via TTL (≤2s) |
 | `grovefs import ... --meta-store URI` (or `GROVEFS_META_STORE`) | URI = `postgres://…` or `treedb://host:port` | the nodes go into that tier's tree (PG: the view schema's `node` table; treedb: the engine tree on the instance the name is placed on) while **the bytes still land only in `blocks/` under the executing machine's `--data-dir`**; feeding them through the mountpoint (§14.2) is the route for bytes that are not on that machine |
+| `grovefs import ... --since N` | N = unix seconds | the **prune watermark** of an incremental import: a source directory whose `mtime` predates N and which is already present in the view is skipped whole, with no descent. A new or renamed entry always bumps its parent directory's `mtime`, so this prune cannot miss an addition. When unset it defaults to the watermark saved by the **last successful import** of that view+source+prefix triple |
+| `grovefs import ... --full` | — | ignore the saved watermark and rescan the whole source tree. It only releases the **walk** — the "a name already in the view is skipped" rule still applies, so no existing file is re-imported. Use it when an external tool rewrote the source by rename/replace, or whenever the `mtime` story is uncertain |
 | `grovefs import ... --dry-run` | — | reports only how many dirs/files would be imported, **not even creating the view db** |
 
 ```bash
@@ -848,7 +859,7 @@ grovefs mount --view F -m /mnt/F2 --manager MGR --roster-key-file KEY --layout h
 | Let different teams see different shapes | the same fork over multiple mountpoints each with `--layout`; or fork another copy | `--layout` is a client display layer, **not a security boundary** |
 | Follow the base tree's additions/renames | **not supported**; re-fork (blue-green rename) | a fork is a **point-in-time snapshot** (§2.4) |
 | Upload a new file inside the fork | `touch` empty file allowed; writing content `EROFS` | the content gate is a client gate, the hard boundary remains the server's token/key |
-| Base view on PG / treedb | `view fork` still works | PG does a cross-schema `INSERT … SELECT`; bytes via the shared ledger, the same contract as SQLite (`forksrv` verified). The treedb tier runs `copy_tree` engine-side on the instance that already holds the base, and `view list` / `view rm` answer from the engine's own listing — but `M_OPEN` resolves a fork name through the local file store, so the mount answers "fork view 'F' has no tree in <meta-dir> (local files) — removed out-of-band?" and `view graft` answers "no source tree <meta-dir>/meta/<B>/<B>.db — a graft copies names out of a LOCAL SQLite view" (§15.9) |
+| Base view on PG / treedb | `view fork` still works | PG does a cross-schema `INSERT … SELECT`; bytes via the shared ledger, the same contract as SQLite (`forksrv` verified). The treedb tier runs `copy_tree` engine-side on the instance that already holds the base, and `view list` / `view rm` answer from the engine's own listing and `M_OPEN` resolves a fork name by asking each engine (`find_tree_home`), so the mount carries structure-writable / content-`EROFS` semantics; `view graft` answers "no source tree <meta-dir>/meta/<B>/<B>.db — a graft copies names out of a LOCAL SQLite view" (§15.9) |
 | Treat the fork as a public name/alias | no, `alias` refuses pointing at a fork | a fork is a tree identity; for a public name use `apikey create --view F` |
 | Move to another machine | `view export --view F` + `import --as-fork B` | bytes `rsync blocks/` separately (§3.4.2) |
 | Delete the fork and also reclaim bytes | `view rm --name F` | only bytes whose ledger hit zero are truly reclaimed; `--base` on a fork is refused |
@@ -1640,6 +1651,7 @@ Semantics and boundaries:
 - **The control store is not a view**: under `meta/` the **directory name is the type** — `_control/` is the control plane (ledger, keys, accounts), `views/` holds the derived/alias definitions, and every other directory is one physical view tree (carrying its own `<name>.db` inside). The judgement lives in exactly **one** place (`meta::list_view_trees`) — otherwise a console account library would appear in `view list` as a mountable fake view and drag `refs rebuild`/`gc`/`fork drop` down with it.
 - **Export and import are two dedicated routes** (`/api/export`, `/api/import`), not generic ops: they ship a file body and take session + CSRF the same way. Importing a **new base view** remains admin-only (`view.create` is a deployment decision); a `user` importing a tree they govern uses `as_fork=<their own base view>`.
 - **A routable bind address must be admitted explicitly**: over plain HTTP, `--listen 0.0.0.0` puts every sign-in and every governance call on the wire unencrypted, so the gateway refuses to start by default. Either terminate TLS in a reverse proxy in front (and pass `--use-x-forwarded-for`, otherwise the throttling and the audit will show the proxy's address for everyone), or pass `--allow-insecure-http` to state that the network is trusted end to end. With `--use-x-forwarded-for` on, make sure only that proxy can reach the port — otherwise the client address in the header is whatever the caller chose.
+- **The gateway's own concurrency tier is `--workers` (default 4)**: that number IS the console requests in flight — one governance call occupies its thread until it returns, so this single value caps both the concurrency and the number of browsers that can be waiting at once, and anything beyond it queues in the listener. It is a **separate gate** from the server-side `GROVEFS_META_WORKERS` (default 8, env table in §1.1): browser → gateway → governance port, so one request passes two gates. Tune `--workers` by "how many people click at once, and is anyone running a slow deployment-wide verb" — not by connection count.
 - **The last lock cannot be destroyed**: demoting or deleting the **only enabled administrator** is refused (`'rootops' is the only enabled administrator — create a second admin and verify you can sign in as it before demoting this one`); create the second admin and verify you can sign in as it before touching the first.
 - **Feature flag**: `web` is a default feature on top of `native`; `cargo build --no-default-features --features remote-only` produces a client-only binary without the gateway or the page (and therefore without tiny_http).
 
@@ -2389,9 +2401,12 @@ Kernel ≥ 4.5 is required for multithreaded dispatch (`clone_fd` depends on `FU
 uname -r                                   # 期望 >= 4.5
 ls -l /dev/fuse                            # 存在且当前用户可读写
 which fusermount fusermount3 || true       # 至少有一个
+ulimit -n                                  # hand-started services only: expect >= 65535 (§11.4)
 ```
 
 Data-disk requirement: the filesystem that `data-server --data-dir` sits on must have real capacity — all file bytes land as objects under its `blocks/`, so **don't** build the data root on tmpfs.
+
+fd budget: a `[Service]` section without `LimitNOFILE` gets systemd's `DefaultLimitNOFILE` (**1024**), and a hand-started process usually sits at the same order. All three roles (`data-server`/`meta-server`/`mount`) need **65535** — while `cp -r` pushes a wave of small files, the data-server holds several object files open at once on top of its TCP connections, and hitting 1024 answers `EMFILE (Too many open files)`. The unit form and how to verify it are in §11.4/§11.5; by hand, run `ulimit -n 65535` before starting. Raising it also raises the server-side object-handle cache ceiling (about 3/4 of the soft limit), so a growing object count no longer accumulates fd occupancy.
 
 ### 11.1 Build and install the binary
 
@@ -2440,6 +2455,7 @@ After=local-fs.target
 
 [Service]
 EnvironmentFile=/etc/grovefs/grovefs.env
+LimitNOFILE=65535
 ExecStart=/usr/local/bin/grovefs data-server --listen 0.0.0.0:50100 --data-dir /data/cluster --token ${GROVE_TOKEN}
 Restart=on-failure
 RestartSec=2
@@ -2456,6 +2472,7 @@ After=local-fs.target
 
 [Service]
 EnvironmentFile=/etc/grovefs/grovefs.env
+LimitNOFILE=65535
 ExecStart=/usr/local/bin/grovefs meta-server --meta-dir /data/cluster --listen 0.0.0.0:50110 --token ${GROVE_TOKEN}
 Restart=on-failure
 RestartSec=2
@@ -2469,7 +2486,10 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now grove-data-server grove-meta-server
 systemctl status grove-data-server grove-meta-server    # 两个 active (running)
 ss -lntp | grep -E '50100|50110'                        # 两个端口在听
+cat /proc/$(pgrep -f 'grovefs data-server')/limits | grep open   # Max open files = 65535 (so LimitNOFILE took effect)
 ```
+
+> Both units carry `LimitNOFILE=65535` (the fd budget in §11.0): without it, a bulk copy of tens of thousands of small files hits `EMFILE` on the data-server side. There is no need to edit the global `/etc/systemd/system.conf` for this (too broad a blast radius); the `/proc/<pid>/limits` line above is the check.
 
 > `meta-server`'s metadata root uses the subcommand parameter `--meta-dir` (taking precedence over the global `--home`; `--home` is the global default root); `data-server`'s data root is `--data-dir`; the two are unrelated, and neither needs the global `--home`.
 
@@ -2543,6 +2563,7 @@ Wants=network-online.target
 
 [Service]
 EnvironmentFile=/etc/grovefs/grovefs.env
+LimitNOFILE=65535
 # 上次异常退出可能留个死挂载,先清掉(- 表示失败也继续)
 ExecStartPre=-/usr/bin/fusermount -u /mnt/%i
 # Mount coordinates resolve ONLY from the manager (§4.2); there are no hand-typed --meta-server/--data-servers on the ExecStart below:
@@ -2854,9 +2875,9 @@ HA topology rolling upgrade (writes uninterrupted, except the instant of switcho
 After any upgrade/config change, run the full board (stage list in §10) on a machine with a build environment, or only the planes you care about:
 
 ```bash
-bash .build-bin/run_all.sh                    # 全板(build 自动前置)
-SKIP_BENCH=1 bash .build-bin/run_all.sh       # 纯功能回归,跳过吞吐基准
-bash .build-bin/run_all.sh metasrv ha locks   # 只跑指定套件(build 自动补)
+bash .build-bin/run_all.sh                    # whole board (build is prepended automatically)
+SKIP_BENCH=1 bash .build-bin/run_all.sh       # pure functional regression, skip the throughput bench
+bash .build-bin/run_all.sh metasrv ha locks   # only the named suites (build is added if needed)
 ```
 
 GREEN verdict: all suites PASS (`pg` auto-SKIPs on a host without PG, not lowering GREEN; `bench` is reference-only and never gates the result).
@@ -2868,17 +2889,17 @@ GREEN verdict: all suites PASS (`pg` auto-SKIPs on a host without PG, not loweri
 > Target topology (fixed IPs, copy as-is):
 >
 > ```
->                      存储服务器 192.168.1.10
->         ┌───────────────────────────────────┐
->         │ data-server :50100   字节存 /data/blocks/       │
->         │ meta-server :50110   权威树存 /data/meta/<view>/   │
->         │          (默认 embedded SQLite3,无需安装任何数据库)    │
->         │ manager   :50055   挂载坐标只从它签发的 roster 解析    │
->         └─────────┬─────────────────┬────────┘
->             ▲ 读写                   ▲ 只读
->  客户端A 192.168.1.11            客户端B 192.168.1.12
->  挂载到 /mnt/da(读写)           挂载到 /mnt/db(只读)
->         两台挂同一个 --view share → 同一棵权威树,A 写 B 秒可见
+>                      storage host 192.168.1.10
+>         ┌────────────────────────────────────────────────────────────────────────────┐
+>         │ data-server :50100   bytes live in /data/blocks/                           │
+>         │ meta-server :50110   authoritative tree in /data/meta/<view>/              │
+>         │             (embedded SQLite3 by default - nothing to install)             │
+>         │ manager     :50055   mount coordinates resolve only from its signed roster │
+>         └──────────────┬──────────────────────────────────────────────┬──────────────┘
+>                        ▲ read-write                                    ▲ read-only
+>                      client A 192.168.1.11                           client B 192.168.1.12
+>                      mounted at /mnt/da (rw)                         mounted at /mnt/db (ro)
+>       both mount the same --view share -> one authoritative tree: a write on A is visible on B within seconds
 > ```
 >
 > The two clients mount **the same view `share`** (sharing one tree), only B is read-only. If A/B should see **two mutually invisible** trees, just change B's `--view` to another name (§2 view isolation).
@@ -3016,6 +3037,7 @@ Description=GroveFS data-server
 After=local-fs.target
 [Service]
 EnvironmentFile=/etc/grovefs/grovefs.env
+LimitNOFILE=65535
 ExecStart=/usr/local/bin/grovefs data-server --listen 0.0.0.0:50100 --data-dir /data --token ${GROVE_TOKEN}
 Restart=on-failure
 RestartSec=2
@@ -3028,6 +3050,7 @@ Description=GroveFS meta-server
 After=local-fs.target
 [Service]
 EnvironmentFile=/etc/grovefs/grovefs.env
+LimitNOFILE=65535
 ExecStart=/usr/local/bin/grovefs meta-server --meta-dir /data --listen 0.0.0.0:50110 --token ${GROVE_TOKEN}
 Restart=on-failure
 RestartSec=2
@@ -3043,7 +3066,7 @@ sudo systemctl enable --now grove-data-server grove-meta-server grove-manager   
 sudo grovefs view --meta-dir /data create --view share
 ```
 
-**Meaning of every setting in the unit**: `EnvironmentFile` keeps the token out of both the unit file and the ps command line (a passphrase on the command line is visible to any same-machine user via `ps aux`); not writing `Type` means simple — the two servers are foreground blocking processes anyway, systemd just watches process liveness; `Restart=on-failure` respawns on crash (OOM/segfault etc. nonzero exits), watch §12.1's log inspection for repeated respawns; `After=local-fs.target` ensures the service starts only after the disk holding /data is mounted.
+**Meaning of every setting in the unit**: `EnvironmentFile` keeps the token out of both the unit file and the ps command line (a passphrase on the command line is visible to any same-machine user via `ps aux`); `LimitNOFILE=65535` raises the fd budget (without it systemd's `DefaultLimitNOFILE` of 1024 is in force, and a bulk copy of tens of thousands of small files hits `EMFILE` on the data-server side, §11.0); not writing `Type` means simple — the two servers are foreground blocking processes anyway, systemd just watches process liveness; `Restart=on-failure` respawns on crash (OOM/segfault etc. nonzero exits), watch §12.1's log inspection for repeated respawns; `After=local-fs.target` ensures the service starts only after the disk holding /data is mounted.
 
 Firewall (run on the storage machine, opening the two service ports plus the one bootstrap port only to the intranet subnet):
 
@@ -3109,6 +3132,7 @@ After=network-online.target
 Wants=network-online.target
 [Service]
 EnvironmentFile=/etc/grovefs/grovefs.env
+LimitNOFILE=65535
 ExecStartPre=-/usr/bin/fusermount -u /mnt/da      # 清掉上次异常退出可能留的死挂载;- 表示失败也继续
 ExecStart=/usr/local/bin/grovefs mount --view share --foreground --manager 192.168.1.10:50055 --roster-key-file /etc/grovefs/roster.key --token ${GROVE_TOKEN} -m /mnt/da
 Restart=on-failure
@@ -3150,6 +3174,7 @@ Wants=network-online.target
 
 [Service]
 EnvironmentFile=/etc/grovefs/grovefs.env
+LimitNOFILE=65535
 ExecStartPre=-/usr/bin/fusermount -u /mnt/db
 ExecStart=/usr/local/bin/grovefs mount --view share --foreground --manager 192.168.1.10:50055 --roster-key-file /etc/grovefs/roster.key --token ${GROVE_TOKEN} --ro -m /mnt/db
 Restart=on-failure
@@ -3712,6 +3737,7 @@ sudo chmod 600 /etc/grovefs/meta.env
 ```ini
 [Service]
 EnvironmentFile=/etc/grovefs/meta.env
+LimitNOFILE=65535
 ExecStart=/usr/local/bin/grovefs meta-server --listen 0.0.0.0:50110 \
           --meta-store ${GROVEFS_META_STORE}
 ```
@@ -3892,19 +3918,19 @@ This section gives the capability boundaries tier by tier for the two non-SQLite
 
 #### treedb tier
 
-Stack shape (run on this machine): `treedb-server --dir E --listen T` + `meta-server --meta-dir S --listen M --control-listen C --meta-store treedb://T` + `data-server --data-dir R`; governance verbs go through `--control-server C --api-key <admin key>` (the offline form is refused — see the last row).
+Stack shape (run on this machine): `treedb-server --dir E --listen T` + `meta-server --meta-dir S --listen M --control-listen C --meta-store treedb://T` + `data-server --data-dir R`; governance verbs go through `--control-server C --api-key <admin key>` (an offline form is refused verb by verb — the exact wording is in the table below).
 
 | Operation | Under the treedb backend | Failure wording / actual behavior | Alternative |
 | --- | --- | --- | --- |
-| `view create` / `fork` / `define` / `alias` / `list` / `rm` | **usable** (through the governance port) | the create echo names the instance it landed on: `created BASE view 'big' in treedb on instance 'primary' at <T> (via <C>)`; `forked view 'lab' from base 'big': 2 entries, 1 shared object`; `view list` prints `fork 'lab' of base 'big'` | definition and tree live in two places — §5.0 |
-| mounting a fork this tier built | **cannot be mounted** | the fork tree really is in the engine (`view list` shows it, `view rm` deletes it), yet `M_OPEN` still judges a fork name against the **local files** that hold the control plane: `view 'lab' cannot be opened on this meta-server: fork view 'lab' has no tree in <meta-dir> (local files) — removed out-of-band?`, and the server log carries the same sentence (`M_OPEN view='lab' resolve failed: …`) | to get “a tree you may freely `mkdir`/`mv`/`rm`” on this tier, create another BASE view (`view create` + write through a mount); keep fork for the SQLite/PG tiers (table above) |
-| `view graft` | refused | `no source tree <meta-dir>/meta/big/big.db — a graft copies names out of a LOCAL SQLite view`: the graft source is read from a local SQLite file, which this tier does not have | to ingest only part of a tree, create a base view on this tier and write the wanted names through a mount (§15.13) |
+| `view create` / `fork` / `define` / `alias` / `list` / `rm` | **usable** (through the governance port) | the create echo names the instance it landed on: `created BASE view 'tbhome' in treedb on instance 'primary' at <T> (via <C>)`; `forked view 'lab' from base 'tbhome': 1 entries, 1 shared object`; `view list` prints `fork 'lab' of base 'tbhome' (independent tree: structure writable, content refused EROFS; deletes touch only this view)` | definition and tree live in two places — §5.0 |
+| mounting a fork this tier built | **works** (same contract as the other two tiers) | `M_OPEN` asks the engines there too (`physical_tree_exists` takes the `find_tree_home` branch). Measured on this host: `forked view 'lab' from base 'tbhome': 1 entries, 1 shared object` → `mount --view lab -m M --manager G --roster-key-file F` comes up, `ls M` shows the entries the fork was seeded with, `echo x > M/a.txt` returns `EROFS` (the shell words it as “Read-only file system”), `mkdir M/organize` and `rm M/a.txt` are admitted; after the delete the base view still lists `a.txt` and the object count under `blocks/` is unchanged | nothing to substitute; `view graft` is still refused on this tier (next row) |
+| `view graft` | refused | `no source tree <meta-dir>/meta/tbhome/tbhome.db — a graft copies names out of a LOCAL SQLite view`: the graft source is read from a local SQLite file, which this tier does not have | to ingest only part of a tree, create a base view on this tier and write the wanted names through a mount (§15.13) |
 | `view export` / `view import` | refused tier-wide | each sentence names its own remedy: export answers `view export/import is not implemented for a treedb store — treedb snapshots its own directory (`treedb snapshot`), which is the durable dump of these trees`; import answers `view export/import is not implemented for a treedb store — create the base with `view create` and write it through a mount` | engine-side `treedb snapshot` / `treedb-backup` / `treedb-dump`+`treedb-load` / `treedb-pitr` (the treedb paragraph of §5.4) |
-| `import` (zero-copy directory ingest) | **usable** | nodes reach the placed instance through the engine's POSIX metadata ops while bytes are hardlinked into the **executing machine's** `R/blocks/`: measured `imported into view 'legacy' under /src: 1 dir, 2 objects (2 hardlinked zero-copy, 0 copied), 0 skipped, 0 failed`, after which `view list` shows `base view 'legacy'` | same as §15.10; bytes that are not on that machine go through the mountpoint (§14.2) |
+| `import` (zero-copy directory ingest) | **usable** | nodes reach the placed instance through the engine's POSIX metadata ops while bytes are hardlinked into the **executing machine's** `R/blocks/`: measured `- created BASE view 'imported2' (target was absent); imported 1 object` followed by `+ imported into view 'imported2' under /src: 1 dir, 1 object (1 hardlinked zero-copy, 0 copied), 0 skipped, 0 failed`, after which `view list` shows `base view 'imported2' -> tree inside the treedb engine` | same as §15.10; bytes that are not on that machine go through the mountpoint (§14.2) |
 | `refs rebuild` | refused | `\`refs rebuild\` has nothing to do for a treedb store: holder counts are maintained inside the engine, never in a separate ledger` — this tier's `_control/` has no `refs.db` to recompute | no alternative needed: the engine maintains holder counts per op |
 | `gc` (orphan audit) | refused | `gc audit is not implemented for a treedb store — it would report every object as garbage, which is worse than refusing` (the engine has no aggregate query, so refusing beats calling live bytes garbage) | this tier runs no in-place orphan audit; release follows the normal delete-name → engine count path |
-| `du` | usable | the tree is asked of the meta-server and the bytes of the data-server: `du --view V --meta-server H:P --data-servers H:P` (the offline `--meta-store treedb://` form is refused the same way) | same as SQLite (§8.4) |
-| `apikey` / audit / web accounts | usable, and they **stay in the server's local SQLite** | measured landing spots: `<meta-dir>/meta/_control/{api_keys,web_accounts}.db` (with `-wal`/`-shm`) plus `store.key`, while `meta/big/lab/lab.layout` is local and that directory holds **no** `.db` (the tree is in the engine) | only the PG tier moves that whole plane into `grovefs_control` (§5.0) |
+| `du` | usable | the tree is asked of the meta-server and the bytes of the data-server: `du --view V --meta-server H:P --data-servers H:P` . The offline form gets nowhere on this tier: `du --meta-store treedb://…` has no treedb branch, so the URI lands in the PostgreSQL opener and answers `error: postgres connect invalid connection string` — a mis-report rather than a named refusal, which is why this tier uses only the remote form above | same as SQLite (§8.4) |
+| `apikey` / audit / web accounts | usable, and they **stay in the server's local SQLite** | measured landing spots: `<meta-dir>/meta/_control/{api_keys,web_accounts}.db` (with `-wal`/`-shm`) plus `store.key`, while `meta/tbhome/lab/lab.layout` is local and that directory holds **no** `.db` (the tree is in the engine) | only the PG tier moves that whole plane into `grovefs_control` (§5.0) |
 | HA: `--role standby` / `--peer` / `--witness` | fails immediately on startup | `--meta-store treedb://… cannot be combined with --role standby / --peer / --witness: GroveFS-native HA snapshot shipping is SQLite-only.`, and the remedy sentence that follows names treedb's own recovery path | the engine recovers from its own WAL and snapshots while `meta-server` runs single-instance (§5.5) |
 | an offline command given `--meta-store treedb://…` directly | refused | `grovefs view does not drive --meta-store treedb://…: only \`grovefs meta-server --meta-store treedb://host:port\` (an EXPERIMENTAL \`--features treedb\` build) serves that engine, so manage its views through it (\`--meta-server <host:port>\`)` | use `--control-server H:P --api-key <admin key>` (§3.5.2); the exception is `grovefs import`, which implements its own treedb arm |
 
@@ -3980,7 +4006,7 @@ Acceptance: after `dd if=/dev/urandom of=/mnt/big/big.bin bs=1M count=64`, all t
 | --- | --- | --- |
 | Same tree, different clients see different shapes, **and read-only distribution** | derived view `view define` | `$G view --meta-dir D define --name lens_docs_only --base team --rules docs.rules` |
 | Just a public rename of the same tree, **read-write unchanged** | pure alias `view alias` | `$G view --meta-dir D alias --name bias_public --real team` |
-| An independent directory tree you can freely `mkdir`/`mv`/`rm`, **content read-only** | fork (all three tiers build one: SQLite copies the `.db`, PG does a cross-schema `INSERT…SELECT`, treedb an engine-side `copy_tree`; a treedb fork does not mount, §15.9) | `$G view --meta-dir D fork --name lab --base team` |
+| An independent directory tree you can freely `mkdir`/`mv`/`rm`, **content read-only** | fork (all three tiers build one: SQLite copies the `.db`, PG does a cross-schema `INSERT…SELECT`, treedb an engine-side `copy_tree`; the treedb tier is the same contract, §15.9) | `$G view --meta-dir D fork --name lab --base team` |
 | The client tunes its own shape ad hoc, and needs to write | `mount --layout F` | `$G mount --view team --layout rules.txt -m /mnt/team --manager MGR:50055 --roster-key-file F` |
 
 ```bash
@@ -4059,9 +4085,9 @@ $G meta-server --listen 0.0.0.0:50110
 | Within 2 seconds after a mount, other clients don't see the change | Not a bug: TTL ≤2s; if it never syncs, check whether both places connect to the **same** meta | §4's "two consistency modes" |
 | `connection refused` / handshake timeout | The firewall opened only one of them, or the tokens differ | §11.6, §11.7 acceptance checklists |
 
-### 15.17 Per-backend full tracks (SQLite / PG each: one complete path from deployment to acceptance)
+### 15.17 Per-backend full tracks (SQLite / PG / treedb each: one complete path from deployment to acceptance)
 
-The scenarios above split by "what you want to do"; this section switches viewpoint: **one complete path per database** — deployment → usage → operations → acceptance, copyable start to finish without jumping between §15.2–§15.16. The two tiers differ in only **2 landing points** (native HA, in-place `gc --data-dir`); every other command keeps the same name and arguments, just swapping `--meta-dir` for `--meta-store <URI>`. The client mount command is byte-for-byte identical across both tiers. Topology follows §13: storage host `192.168.1.10`, clients A/B, PG host `192.168.1.20`; replace IP/paths/passwords with your own.
+The scenarios above split by "what you want to do"; this section switches viewpoint: **one complete path per database** — deployment → usage → operations → acceptance, copyable start to finish without jumping between §15.2–§15.16. SQLite and PG differ at only **2 landing points** (native HA, in-place `gc --data-dir`); every other command keeps the same name and arguments, just swapping `--meta-dir` for `--meta-store <URI>`. The client mount command is byte-for-byte identical across all three tiers. The experimental treedb tier differs in **shape** at two more points: its landing is mixed (trees in the engine, control plane in the server's own local SQLite), and offline `view`/`mcp`/`refs`/`gc` carrying a `treedb://` URI are refused on the spot — governance for this tier always goes through the server. Per-command comparison in §10.1, why you would pick a tier in §4.1. Topology follows §13: storage host `192.168.1.10`, clients A/B, PG host `192.168.1.20`, treedb engine host `192.168.1.30`; replace IP/paths/passwords with your own.
 
 #### 15.17.1 SQLite (default tier, no database service installed)
 
@@ -4119,6 +4145,39 @@ grovefs gc --control-server 192.168.1.10:50112 --api-key <id:secret> --data-serv
 
 **Acceptance**: `psql -c '\dn grovefs_v_*'` shows share's hex schema + the client mount command unchanged + after unmount and quiescence the `pg_stat_activity` connections fall back on their own (`--engine-idle-secs` eviction, §15.6).
 
+#### 15.17.3 treedb tier (experimental: needs a `--features treedb` build; trees in the engine, control plane left on the server)
+
+**Deployment** (engine host `192.168.1.30`: one `treedb-server` holding its own `--dir`, one snapshot plus one WAL. This tier has **no per-instance username/password to fill in** in this repository — the URI is the entire identity (`docs/adr/0003-treedb-address-identity.md`)):
+
+```bash
+grovefs data-server --listen 0.0.0.0:50100 --data-dir /data --token "$TOK"   # bytes still land in /data/blocks, word-for-word as on the other two tiers
+grovefs meta-server --meta-dir /data --meta-store treedb://192.168.1.30:50120 --listen 0.0.0.0:50110 --token "$TOK" \
+    --control-listen 0.0.0.0:50111        # --meta-dir is still given: it houses the definitions and the keys; a comma list lands each new tree on the least-loaded writable instance (docs/adr/0004)
+grovefs apikey --meta-dir /data create --label ops --for admin --owner root   # the control plane is local here, so the first admin key must be minted on the host holding the store
+```
+
+**Usage** (governance must go through the server: an offline command carrying `treedb://` is refused, and the way out is exactly `--control-server` plus the key above):
+
+```bash
+grovefs view --control-server 192.168.1.10:50111 --api-key '<id>:<secret>' create --view share   # the tree is built inside the engine; no local <view>.db
+grovefs view --control-server 192.168.1.10:50111 --api-key '<id>:<secret>' define --name lens_docs --base share --rules /etc/grovefs/docs.rules   # the definition stays server-side local, it does not enter the engine
+grovefs view --control-server 192.168.1.10:50111 --api-key '<id>:<secret>' fork --name lab --base share   # the fork's new tree is planted on the instance the base lives on; `M_OPEN` asks the engine for a fork name here (`find_tree_home`), so it mounts with structure writable and content `EROFS` (§15.9)
+grovefs mount --view share --manager 192.168.1.10:50055 --roster-key-file /etc/grovefs/roster.key --token "$TOK" -m /mnt/da   # the client mount command is byte-for-byte identical across all three tiers
+```
+
+**Operations** (**two things must be copied**: the engine directory (plus its archive directory when archiving is on) and the server's `--meta-dir`; copying only one half loses the other. The three shapes — cold copy, online snapshot `treedb-backup --primary HOST:PORT --out F.dump`, point-in-time `--archive-dir` — with every command and the three things that do not exist are in §12.3):
+
+```bash
+# the engine half, taken online (the primary does not stop and needs no checkpoint first); cold copy and point-in-time in §12.3
+treedb-backup --primary 192.168.1.30:50120 --out /backup/eng-$(date +%F).dump
+# the control-plane half is plain server-local SQLite: cold-copy the whole --meta-dir (meta/_control/ included) — missing either half loses half
+grovefs view --control-server 192.168.1.10:50111 --api-key '<id>:<secret>' list   # the authority on "which views exist" is the engine (Op::ListViews)
+```
+
+**Acceptance**: `view list` shows share (for this tier "which views exist" is answered by the engine) + `findmnt` shows a normal mount while the client has no idea the backend is an engine + the five verbs `graft`/`view export`/`view import`/`gc`/`refs rebuild` each refuse verbatim and name their replacement (§15.9).
+
+**Two traps**: ① offline commands do not drive this tier — `view`/`mcp`/`refs` refuse on the spot with a `--meta-store treedb://…` URI and say only `meta-server` drives the engine, and `gc` has no `--meta-store` flag at all (its backend comes from `GROVEFS_META_STORE`), which draws the same named refusal; ② **an engine PITR does not roll back the local control plane** — after rewinding to some seq, views created after the watermark disappear with the engine, but the keys minted and the definitions created before it are still in the local store, so **both halves must be stepped back to the same point in time** (§12.3).
+
 ---
 
 ## 16. Internal-mechanism overview and extension development (for readers who change the code)
@@ -4127,7 +4186,7 @@ grovefs gc --control-server 192.168.1.10:50112 --api-key <id:secret> --data-serv
 
 ### 16.1 Extension points: three traits, one decorator
 
-- **`MetaProvider`** (`src/meta.rs`, 30 methods): the full metadata-layer contract — `lookup`/`getattr`/`readdir`/`create_node`/`rename`/`lock_op`/`fence_handle`/`fetch_fence_epoch`… Four extension points carry default implementations: `readdir_page`/`supports_paged_readdir`/`display_targets`/`flush_listing` (the last being the "if you cache listings yourself, you must be flushable by an invalidation push" half of the contract). Five implementers: `MetaEngine` (local SQLite, one db per view), `PgEngine` (`src/pg_store.rs`, PG, one schema per view), `MetaStore` (enum, picks Sqlite/Pg at runtime, meta-server server side; a `--features treedb` build carries a third arm, Treedb), `RemoteMeta` (client), `LayoutMeta` (the governance decorator). PG is not a new tree-engine semantic: `MetaStore::open_sqlite`/`open_pg` swap the storage kernel behind the same method surface — so every feature automatically runs on both backends, and the acceptance test is rerunning the same assertions with parameters swapped (§10). The treedb arm drives trees through that same surface but does not take `graft`/`view export`/`view import`/`gc`/`refs rebuild`, and `M_OPEN` still resolves a fork name against the local file store (§15.9).
+- **`MetaProvider`** (`src/meta.rs`, 30 methods): the full metadata-layer contract — `lookup`/`getattr`/`readdir`/`create_node`/`rename`/`lock_op`/`fence_handle`/`fetch_fence_epoch`… Four extension points carry default implementations: `readdir_page`/`supports_paged_readdir`/`display_targets`/`flush_listing` (the last being the "if you cache listings yourself, you must be flushable by an invalidation push" half of the contract). Five implementers: `MetaEngine` (local SQLite, one db per view), `PgEngine` (`src/pg_store.rs`, PG, one schema per view), `MetaStore` (enum, picks Sqlite/Pg at runtime, meta-server server side; a `--features treedb` build carries a third arm, Treedb), `RemoteMeta` (client), `LayoutMeta` (the governance decorator). PG is not a new tree-engine semantic: `MetaStore::open_sqlite`/`open_pg` swap the storage kernel behind the same method surface — so every feature automatically runs on both backends, and the acceptance test is rerunning the same assertions with parameters swapped (§10). The treedb arm drives trees through that same surface but does not take `graft`/`view export`/`view import`/`gc`/`refs rebuild`, and `M_OPEN` resolves a fork name by asking the engines (`find_tree_home`), so a treedb fork mounts (§15.9).
 - **`StorageBackend`** (`src/backend/mod.rs`, 10 methods): data-object IO — `new_key`/`create`/`read`/`write`/`len`/`fsync`/`truncate`/`remove`/`import_at`/`statvfs`. Implementers: `LocalBackend`/`ShardedBackend`/`PlacementBackend`/`RemoteBackend`. The 256-bucket sharding and striping both live behind this layer; the FUSE layer does not know which disk an object rests on.
 - **`LayoutMeta`** (`src/layout.rs`, the governance decorator): wraps any `MetaProvider` to do "source path ↔ display path" translation, materializing no directory entries. `mount --layout` (client side) and the server-side derived view converge on **the same decorator implementation** — the byte-for-byte identical displayed shape is no coincidence, it's the same code.
 
