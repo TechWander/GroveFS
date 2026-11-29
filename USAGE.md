@@ -140,8 +140,8 @@ cargo build --release                                       # 产物:target/rele
 | `GROVEFS_PG_READ_POOL_MAX` | `meta-server --pg-read-pool-max` | PG 读连接保留上限，默认 = 地板 |
 | `GROVEFS_PG_POOL_IDLE_SECS` | `meta-server --pg-pool-idle-secs` | 高出地板的连接空闲多少秒后收回（默认 60，`0` 关闭回收）。视图级可用 `grovefs view pool --idle-secs` 覆盖（§6.2） |
 | `GROVEFS_PG_SYNC_COMMIT` | —（内部调优） | PG 写连接会话级 `SET synchronous_commit`；默认 `on`（PG 默认），`off`/`false`/`0`/`async` 时 COMMIT 返回不再等本地 WAL 落盘。同台架（写语句缓存已在位）N=4 写路径 5,225 → 6,142 ops/s（+18%），N=1/N=8 在抖动内，代价是崩溃可丢最近若干已提交事务、配同步备机时也放弃等待确认（RPO=0 必须留 `on`） |
-| `GROVEFS_META_WORKERS` | —（`meta-server` 内部调优） | 挂载面/治理面**各自一档** worker 数 = 同时在飞的后端调用上限，默认 8、合法范围 1–1024（解析不出或越界都按未设处理）；每端口另有 2 条 epoll 循环只收帧、从不下场处理请求，所以这个数与连接数无关。启动横幅按端口报出实际形状 |
-| `GROVEFS_META_THREADS` | —（`meta-server` 内部调优） | 设 `1` 让两面退回「每连接一线程」的形状（同台架上做 A/B 的出口，也是非 Linux 构建的默认形状）；其余取值等同未设 |
+| `GROVEFS_META_WORKERS` | —（`meta-server` 内部调优） | 挂载面/治理面**各自一档** worker 数 = 同时在飞的后端调用上限，默认 8、合法范围 1–1024（解析不出或越界都按未设处理）；每端口另有 2 条 epoll 循环只收帧、从不下场处理请求，所以这个数与连接数无关。启动横幅按端口报出实际形状。**这个数不是越大越好**：并发落在同一份存储上时，默认 8 实测比 32 快约 7 倍（同视图 128 连接：8.845 对 64.505 µs/请求），多出来的 worker 只是在同一份存储的锁上排更长的队，推导与数据见 `docs/adr/0009-epoll-frame-isolation.md` §4 ④⑤ |
+| `GROVEFS_META_THREADS` | —（`meta-server` 内部调优） | 设 `1` 让两面退回「每连接一线程」的形状（同台架上做 A/B 的出口，也是非 Linux 构建的默认形状）；其余取值等同未设。两个方向都实测过：低并发和每连接各挂自己的视图时线程面快 1.5–2.8 倍；并发变宽且落在同一份存储上时反过来慢 10.6–18.2 倍（同视图 128 连接：160.871 对 8.845 µs/请求），真实挂载同形（同一树 12 288 项、48 并发热扫：0.032 s 对 2.552 s），见 `docs/adr/0009-epoll-frame-isolation.md` §4 ④⑤ |
 | `GROVEFS_GATEWAY_CTL_PIN` | —（`grovefs web` 专用） | 网关到治理口的连接形状。默认（不设，或任何非 `0` 值）用**常驻控制连接池**：一条 socket 钉住 admin 凭据，省下每 op 的 TCP 建连与认证那两次查询；设 `0` 退回「一请求一连接」。开关存在的理由是它让 A/B 能在**同一部署、同一二进制**里做，也是运维的 kill switch。实测（四机 PG 档、同机两臂交错）：串行 p50 −19…−43%、服务端 CPU/op −10…−50%；并发只在 P=16/32 出真收益（+18%/+25%，P=32 p50 26ms vs 83ms），P≤8 的差值压在轮间散布里。两臂审计行数相同、op 回答逐字节相同（§3.5.2） |
 
 在以上 env 之上,grovefs 启动时还会**自动加载一个 `KEY=VALUE` 配置文件**填入尚未设置的变量——这样连 export 都不用每次敲:
