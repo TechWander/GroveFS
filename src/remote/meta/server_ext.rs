@@ -7223,6 +7223,17 @@ fn meta_open<W: Write>(
                 crate::stats::count(crate::stats::Counter::ShardPlacementErr, 1);
                 eprintln!("meta: M_OPEN view='{shard_key}' placement not recorded: {e}");
             }
+            // The other half of the same statement about this name: a row that
+            // already points HERE but was stamped by an older binary with a
+            // registry PATH. The gate above accepted it because the databases
+            // behind that path are this instance's; saying so in the current
+            // shape is what stops the next `--meta-dir` change from refusing it
+            // (ADR-0008). Written only here, only once per view, and never for
+            // a row that names a peer.
+            if let Err(e) = sh.fold_stale_stamp(&shard_key) {
+                crate::stats::count(crate::stats::Counter::ShardPlacementErr, 1);
+                eprintln!("meta: M_OPEN view='{shard_key}' backend stamp not folded: {e}");
+            }
         }
     }
     // Validate the view resolves (physical db or a parseable derived-view

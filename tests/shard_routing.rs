@@ -47,7 +47,11 @@
 //!   * a home node dying MID-mount fails over down the client's own address
 //!     list, refuses to substitute a second tree for the dead home's view, and
 //!     heals the still-open mount when the operator moves that view onto the
-//!     survivor — no remount, no data lost (ADR-0006 §2 under a real death).
+//!     survivor — no remount, no data lost (ADR-0006 §2 under a real death);
+//!   * the row's `store` column names the DATABASES and not the process's data
+//!     directory, so restarting an instance under a different `--meta-dir`
+//!     keeps it serving the rows it wrote, and a row an older binary stamped by
+//!     registry PATH is honoured once and folded (ADR-0008).
 //!
 //! Needs a reachable PostgreSQL, because a placement table only one process can
 //! read is that process's private opinion. `GROVEFS_PG_TEST_URI` names the
@@ -344,6 +348,26 @@ fn start_swept(
         .prefix("grovefs_shard_")
         .tempdir()
         .unwrap();
+    start_in(dir, name, ring, control, trees, key, meta, ctl, sweep_secs)
+}
+
+/// `start_swept` with the caller's OWN `--meta-dir`. A test that wants to
+/// restart an instance under a DIFFERENT one — and so prove that whatever the
+/// instance wrote into the shared placement table still describes its backend —
+/// must be the party that owns both directories: `TempDir` deletes on drop, so
+/// a directory a helper made is gone before the second boot could read it.
+#[allow(clippy::too_many_arguments)]
+fn start_in(
+    dir: tempfile::TempDir,
+    name: &str,
+    ring: &str,
+    control: &str,
+    trees: Option<&str>,
+    key: &str,
+    meta: String,
+    ctl: String,
+    sweep_secs: Option<u64>,
+) -> Node {
     let mut srv = MetaServer::new(&meta, dir.path())
         // `0` turns idle eviction off: the ONLY thing that may drop a tree in
         // these tests is the placement sweep, which is what is being measured.
@@ -438,6 +462,37 @@ fn placement_rows(pg: &str, ring: &str, me: &str, tag: &str) -> Vec<(String, Str
         .into_iter()
         .filter(|(v, _)| v.starts_with(tag))
         .collect()
+}
+
+/// The `store` column of ONE view's row, read straight from the shared table.
+/// `store.info`'s counts fold a row into a view tally; what the router compares
+/// is the PAIR `(meta, store)`, and a bug in the backend half of it is invisible
+/// in every per-node number.
+fn placement_store(pg: &str, view: &str) -> String {
+    let mut c = postgres::Client::connect(pg, postgres::NoTls).expect("pg for the read");
+    c.query(
+        "SELECT store FROM grovefs_control.meta_placement WHERE view = $1",
+        &[&view],
+    )
+    .expect("read the store column")
+    .into_iter()
+    .next()
+    .expect("the row is still there")
+    .get::<_, String>(0)
+}
+
+/// Name a backend in one row by hand, which is the only way to reach the
+/// disagreement a running deployment can actually be in: `view move` and the
+/// mount-time claim always write `meta` and `store` as one unit, so the shape
+/// the router refuses comes from a `--meta-store` changed under the process, a
+/// row restored onto another box, or an older binary's stamp.
+fn write_placement_store(pg: &str, view: &str, to: &str) {
+    let mut c = postgres::Client::connect(pg, postgres::NoTls).expect("pg for the edit");
+    c.execute(
+        "UPDATE grovefs_control.meta_placement SET store = $1 WHERE view = $2",
+        &[&to, &view],
+    )
+    .expect("name another backend in the row");
 }
 
 /// Remove the key this run minted, so a shared database is left as it was found.
@@ -949,9 +1004,12 @@ fn a_shorter_sweep_shortens_the_window_a_deposed_instance_holds_the_tree() {
     // in one transaction, so no interleaving of the two operators can leave a
     // row naming one instance with the other's backend — the disagreement
     // `a_three_node_ring_routes_by_the_row_not_by_adjacency` shows a mount
-    // refusing. Here the two fingerprints DIFFER (each instance's bare
-    // `--meta-store` URI was adopted into a registry file inside its own base),
-    // which is what makes this a discriminator rather than a tautology.
+    // refusing. Since ADR-0008 the two instances' `store` strings are the SAME
+    // (both spell one PostgreSQL), so this equality no longer says WHICH
+    // process wrote the row — `meta` does that, and the pair assertion is here
+    // to catch a row assembled out of two writers' halves. The backend column
+    // is measured against a changed `--meta-dir` by
+    // `a_moved_meta_dir_keeps_serving_the_rows_it_wrote`.
     let mut c = postgres::Client::connect(&pg, postgres::NoTls).expect("pg for the read");
     let store = c
         .query(
@@ -1955,26 +2013,6 @@ fn a_three_node_ring_routes_by_the_row_not_by_adjacency() {
     // to a process reading the SECOND — and the only honest answer is to refuse,
     // naming both spellings, and leave the table alone. Rewriting `store` to this
     // process's own would make the row describe whoever answered.
-    let read_store = || -> String {
-        let mut c = postgres::Client::connect(&pg, postgres::NoTls).expect("pg for the read");
-        c.query(
-            "SELECT store FROM grovefs_control.meta_placement WHERE view = $1",
-            &[&va],
-        )
-        .expect("read the store column")
-        .into_iter()
-        .next()
-        .expect("the row is still there")
-        .get::<_, String>(0)
-    };
-    let write_store = |to: &str| {
-        let mut c = postgres::Client::connect(&pg, postgres::NoTls).expect("pg for the edit");
-        c.execute(
-            "UPDATE grovefs_control.meta_placement SET store = $1 WHERE view = $2",
-            &[&to, &va],
-        )
-        .expect("name another backend in the row");
-    };
     // SQLite trees, so the fingerprint this instance reports is a WORD and not a
     // URI — which is what makes the two spellings in the refusal impossible to
     // confuse with each other.
@@ -1983,12 +2021,12 @@ fn a_three_node_ring_routes_by_the_row_not_by_adjacency() {
         .expect("a sharded instance reports its tree backend")
         .to_string();
     assert_eq!(
-        read_store(),
+        placement_store(&pg, &va),
         mine,
         "the row a successful mount claimed did not name that instance's own backend"
     );
     let foreign = "postgres://127.0.0.1:5432/grovefs_before_the_switch";
-    write_store(foreign);
+    write_placement_store(&pg, &va, foreign);
     for entry in [&m1.meta, &m2.meta, &m3.meta] {
         let e = RemoteMeta::new(entry, &va)
             .err()
@@ -2005,7 +2043,7 @@ fn a_three_node_ring_routes_by_the_row_not_by_adjacency() {
         one_line(&msg);
     }
     assert_eq!(
-        read_store(),
+        placement_store(&pg, &va),
         foreign,
         "a refused mount rewrote the backend column to its own"
     );
@@ -2024,7 +2062,7 @@ fn a_three_node_ring_routes_by_the_row_not_by_adjacency() {
     );
     // Put the backend back and the same row routes again: the refusal is about
     // the disagreement, not a name this instance has now disowned.
-    write_store(&mine);
+    write_placement_store(&pg, &va, &mine);
     let _a3 = RemoteMeta::new(&m1.meta, &va).expect("a row whose backend agrees mounts again");
 
     let mut teardown = Vec::new();
@@ -2374,20 +2412,247 @@ fn a_home_node_dying_mid_mount_fails_over_then_heals_on_the_move() {
     assert!(m2._srv.is_finished());
     cleanup(&pg, scratch.path(), &key_id);
 }
-// TODO(severity=Medium): a PostgreSQL connection-pool EXHAUSTION case (mount
-// storm against `--pg-*-pool-max`, and the shard path's own `Shard::connect`,
-// which keeps SHARD_POOL_MAX sessions and opens cold for the rest) still needs
-// a knob to assert on. What landed instead, measured 2026-11-28, is the FIXTURE
-// for the ceiling: `take_turn` reads `max_connections` and the live backend
-// count from the server and refuses to start a case that cannot be admitted.
-// The reason it exists is that this file used to fail that way for real — nine
-// cases leaving so many sessions open that the test server sat at 96 of its 100
-// connections and a case opening eight more died with `FATAL: too many
-// connections` on its FIRST move; that is also why the racing-move act above
-// runs two calls at a time rather than a burst. Instances are now stopped by
-// `Node::down`/`Drop`, so the leak that produced those numbers is closed; the
-// exhaustion BEHAVIOUR (what a mount sees when a pool is full) is still
-// untested.
+/// The backend fingerprint names the DATABASES, not the process's data
+/// directory (ADR-0008).
+///
+/// A `--meta-store postgres://…` is ADOPTED into `<--meta-dir>/instances.conf`,
+/// and the fingerprint used to be that PATH. Two consequences, both measured
+/// here over the real listeners:
+///
+///   * two instances of ONE PostgreSQL called themselves two backends, so the
+///     `(meta, store)` pair a racing `view move` writes was consistent only
+///     because one transaction wrote it (see
+///     `a_shorter_sweep_shortens_the_window_a_deposed_instance_holds_the_tree`);
+///   * an instance whose `--meta-dir` moved renamed itself and then refused the
+///     rows IT had written — with `fix --meta-store`, in a deployment whose
+///     `--meta-store` never changed. Nothing in the tree moved; the string in
+///     the table was the only disagreement.
+///
+/// The second act is the one a `psql` read cannot show: the mount must OPEN and
+/// must read back the directory it wrote before the move. The third proves the
+/// fix did not become a wildcard — a pre-ADR-0008 stamp is honoured because the
+/// databases BEHIND that registry path are this instance's, and a path naming
+/// other libraries (or one this box never held) is still refused.
+#[test]
+fn a_moved_meta_dir_keeps_serving_the_rows_it_wrote() {
+    let Some(pg) = pg_uri() else {
+        eprintln!("skipping: no PostgreSQL reachable (set GROVEFS_PG_TEST_URI)");
+        return;
+    };
+    let _turn = take_turn(&pg);
+    let tag = format!("s{}fp", std::process::id());
+    let n_a = format!("{tag}a");
+    let n_b = format!("{tag}b");
+    let scratch = tempfile::Builder::new()
+        .prefix("grovefs_shardkeys_")
+        .tempdir()
+        .unwrap();
+    let (key, key_id) = admin_key(&pg, scratch.path(), &format!("shardtest-{tag}"));
+
+    let m1p = free_port();
+    let m2p = free_port();
+    let ring = format!("{n_a}=127.0.0.1:{m1p},{n_b}=127.0.0.1:{m2p}");
+    let base1 = tempfile::Builder::new()
+        .prefix("grovefs_sharddir_first_")
+        .tempdir()
+        .unwrap();
+    let base2 = tempfile::Builder::new()
+        .prefix("grovefs_sharddir_other_")
+        .tempdir()
+        .unwrap();
+    let n1 = start_in(
+        base1,
+        &n_a,
+        &ring,
+        &pg,
+        Some(&pg),
+        &key,
+        format!("127.0.0.1:{m1p}"),
+        format!("127.0.0.1:{}", free_port()),
+        None,
+    );
+    let n2 = start_in(
+        base2,
+        &n_b,
+        &ring,
+        &pg,
+        Some(&pg),
+        &key,
+        format!("127.0.0.1:{m2p}"),
+        format!("127.0.0.1:{}", free_port()),
+        None,
+    );
+
+    // The adoption really happened, which is what made the old stamp a local
+    // coordinate at all: the file is inside this instance's own `--meta-dir`.
+    let registry = n1.dir.path().join("instances.conf");
+    assert!(
+        registry.exists(),
+        "a bare `--meta-store` is adopted into the instance's own registry: {registry:?}"
+    );
+    // ONE set of databases is ONE backend, whichever directory opened it. The
+    // second half is the password check this column always had: the row is
+    // readable by every instance in the ring and shows up in `store.info`.
+    let mine = n1.info()["shard"]["backend"]
+        .as_str()
+        .expect("a sharded instance reports its tree backend")
+        .to_string();
+    let theirs = n2.info()["shard"]["backend"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(
+        theirs, mine,
+        "two instances of one PostgreSQL named two backends: {theirs} vs {mine}"
+    );
+    assert!(
+        !mine.contains("instances.conf"),
+        "the shared placement table carries a local data directory: {mine}"
+    );
+    assert!(
+        !mine.contains("grovepw"),
+        "the shared placement table carries a password: {mine}"
+    );
+    // And it says something about the databases: host, port and dbname stay.
+    let want = format!(
+        "postgres://{}",
+        pg.rsplit('@')
+            .next()
+            .unwrap_or(&pg)
+            .split('?')
+            .next()
+            .unwrap_or("")
+    );
+    assert_eq!(mine, want, "the fingerprint does not name the databases");
+    // What a pre-ADR-0008 binary WROTE for this same backend. Keeping it next
+    // to `mine` is what stops the acts below being satisfied by a fingerprint
+    // that never changed shape: had the expansion failed and fallen back to the
+    // path, this equality would be the failure.
+    let stamped = format!("postgres registry {}", registry.display());
+    assert_ne!(
+        stamped, mine,
+        "the registry is still being named by its path, so nothing below discriminates"
+    );
+
+    let v = format!("{tag}moved");
+    n1.gov()
+        .call("view.create", json!({"view": v}))
+        .expect("create on n1");
+    let before = RemoteMeta::new(&n1.meta, &v).expect("mount on the home instance");
+    before
+        .create_node(ROOT_INO, "before-the-move", true, None, 0o0755, UID, GID)
+        .expect("mkdir before the move");
+    assert_eq!(
+        placement_store(&pg, &v),
+        mine,
+        "the row a successful mount claimed is not this instance's backend"
+    );
+
+    // ---- the instance is restarted under a DIFFERENT `--meta-dir` ----------
+    // Same shard-id, same mount port, same `--meta-store`: the operator moved
+    // the directory (a renamed disk, a new container, an added `--meta-dir` in
+    // the unit file) and nothing else.
+    n1.down();
+    let base3 = tempfile::Builder::new()
+        .prefix("grovefs_sharddir_moved_")
+        .tempdir()
+        .unwrap();
+    let n1b = start_in(
+        base3,
+        &n_a,
+        &ring,
+        &pg,
+        Some(&pg),
+        &key,
+        format!("127.0.0.1:{m1p}"),
+        format!("127.0.0.1:{}", free_port()),
+        None,
+    );
+    assert_eq!(
+        n1b.info()["shard"]["backend"].as_str(),
+        Some(mine.as_str()),
+        "the moved instance renamed its own backend"
+    );
+    // Before this was fixed the line below failed with `fix --meta-store` on a
+    // deployment whose `--meta-store` had not been touched.
+    let after = RemoteMeta::new(&n1b.meta, &v)
+        .unwrap_or_else(|e| panic!("the instance that moved its --meta-dir refused its own row: {e}"));
+    after
+        .lookup(ROOT_INO, "before-the-move")
+        .expect("the moved instance serves the tree it wrote");
+    after
+        .create_node(ROOT_INO, "after-the-move", true, None, 0o0755, UID, GID)
+        .expect("the moved instance still WRITES to its own tree");
+    // Serving the row is not the same as having rewritten it to describe itself
+    // — the row still names the one backend both directories open.
+    assert_eq!(
+        placement_store(&pg, &v),
+        mine,
+        "a restart under another --meta-dir restamped the table"
+    );
+
+    // ---- a row an OLDER binary stamped, by path ---------------------------
+    write_placement_store(&pg, &v, &stamped);
+    // Aimed at the PEER, so the instance that has to judge the stamp is the one
+    // the row names and not the one the caller dialed.
+    let legacy = RemoteMeta::new(&n2.meta, &v)
+        .unwrap_or_else(|e| panic!("a pre-ADR-0008 row was refused instead of honoured: {e}"));
+    legacy
+        .lookup(ROOT_INO, "after-the-move")
+        .expect("the honoured row serves the same tree");
+    // Restamped ONCE, at the mount — the sweep never writes the folded stamp
+    // (`route()` is the only caller that does), so the line below measures this
+    // mount and not a background pass. Nothing was left for an operator to
+    // clean out of `psql`.
+    assert_eq!(
+        placement_store(&pg, &v),
+        mine,
+        "the pre-ADR-0008 row was not folded to the current shape"
+    );
+
+    // ---- and it is not a wildcard -----------------------------------------
+    // A path this instance was never at is still a foreign backend: the legacy
+    // shape is honoured for exactly the registry it names, so a row restored
+    // from another node's backup keeps refusing instead of silently claiming a
+    // tree that lives somewhere else.
+    write_placement_store(&pg, &v, "postgres registry /srv/some-other-node/instances.conf");
+    let e = RemoteMeta::new(&n1b.meta, &v)
+        .err()
+        .expect("a registry path this instance does not serve was honoured");
+    let msg = e.to_string();
+    assert!(
+        msg.contains("/srv/some-other-node/instances.conf") && msg.contains("--meta-store"),
+        "the refusal did not name the stamped backend and the fix: {msg}"
+    );
+    one_line(&msg);
+    write_placement_store(&pg, &v, &mine);
+    let _ok =
+        RemoteMeta::new(&n1b.meta, &v).expect("a row whose backend agrees mounts again");
+
+    n1b
+        .gov()
+        .call("view.rm_base", json!({"view": v}))
+        .expect("teardown");
+    assert!(
+        placement_rows(&pg, &ring, &n_a, &tag).is_empty(),
+        "the run left a placement row behind"
+    );
+    cleanup(&pg, scratch.path(), &key_id);
+}
+
+// TODO(severity=Medium): the shard path's own `Shard::connect` (SHARD_POOL_MAX
+// warm sessions, opening cold for the rest) still has no EXHAUSTION case. What
+// landed since 2026-11-28 is the other two thirds: `tests/pg_conn_limit.rs` now
+// measures the per-view PG lanes at a real ceiling (an open mount keeps
+// working, a refused one answers with the server's reason in bounded time), and
+// `take_turn` here reads `max_connections` plus the live backend count from the
+// server and refuses to start a case that cannot be admitted. The reason that
+// fixture exists is that this file used to fail for real — nine cases leaving so
+// many sessions open that the test server sat at 96 of its 100 connections and a
+// case opening eight more died with `FATAL: too many connections` on its FIRST
+// move; that is also why the racing-move act above runs two calls at a time
+// rather than a burst. Instances are stopped by `Node::down`/`Drop`, so the leak
+// that produced those numbers is closed.
 // TODO(severity=Medium): a network-partition case (peer reachable at the TCP
 // layer but refusing, or half-open) belongs to the HA suite, not to sharding.
 // The stop seam covers the DEAD case now (`Node::down`); partition is the

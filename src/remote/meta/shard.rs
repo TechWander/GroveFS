@@ -401,6 +401,39 @@ impl Shard {
         &self.store
     }
 
+    /// Does `stamped` describe a backend this process serves?
+    ///
+    /// Its own fingerprint always does. The pre-ADR-0008 spelling
+    /// ([`LEGACY_STORE_PREFIX`]) does when the registry BEHIND that path names
+    /// these same databases — because the question the row answers is about
+    /// databases, and the path was only ever an address for them. Accepting the
+    /// shape alone would be a wildcard: a row restored from another node's
+    /// registry would then be served out of this instance's library, which is
+    /// the failure §5's refusal exists to stop. So the path is opened and
+    /// compared, and a path that cannot be read is simply not this backend.
+    fn backend_is(&self, stamped: &str) -> bool {
+        stamped == self.store || self.names_mine(stamped)
+    }
+
+    /// A row written by an older binary for THIS backend, so the mount that
+    /// proves the tree here can rewrite it in the current shape.
+    fn is_legacy_stamp(&self, stamped: &str) -> bool {
+        stamped != self.store && self.names_mine(stamped)
+    }
+
+    /// Expand an old registry-PATH stamp and compare it with this process's own
+    /// databases. Reading the file is only ever reached for a row this instance
+    /// is named in and that carries the prefix, so the common path stays a
+    /// string compare.
+    fn names_mine(&self, stamped: &str) -> bool {
+        let Some(path) = stamped.strip_prefix(LEGACY_STORE_PREFIX) else {
+            return false;
+        };
+        crate::pg_store::expand_store_spec(&format!("file:{}", path.trim()))
+            .map(|book| book_fingerprint(&book) == self.store)
+            .unwrap_or(false)
+    }
+
     /// Where the placement table lives.
     pub fn control_uri(&self) -> &str {
         &self.ctl
@@ -444,10 +477,25 @@ impl Shard {
         if self.is_solo() {
             return Ok(Home::Mine);
         }
-        match self.read_placement(view)? {
+        let row = self.read_placement(view)?;
+        // A row that names THIS instance under the older stamp is a row the
+        // upgrade left behind. Re-stamp it here, on the verb that intends to
+        // SERVE the name (and only once the routing answer is actually
+        // "mine"): the data path stays write-free, and the table converges
+        // one view at a time instead of keeping a local path as the identity
+        // of a shared database forever.
+        let stale = row
+            .as_ref()
+            .map(|r| r.meta == self.me().name && self.is_legacy_stamp(&r.store))
+            .unwrap_or(false);
+        let home = match row {
             Some(row) => self.decide(view, Some(row)),
             None => self.decide(view, Some(self.pin(view)?)),
+        };
+        if stale && home.is_ok() {
+            let _ = self.write_placement(view, &self.me().name, &self.store, true);
         }
+        home
     }
 
     /// Routing verdict WITHOUT the bootstrap arm of [`Shard::route`]: read the row,
@@ -518,6 +566,31 @@ impl Shard {
         self.write_placement(view, &self.me().name, &self.store, false)
     }
 
+    /// Fold a row this instance owns but an OLDER binary stamped by registry
+    /// PATH ([`LEGACY_STORE_PREFIX`]) into the current shape.
+    ///
+    /// The mount that is about to SERVE the name is the only event that can
+    /// prove the tree is here: the routing gate already accepted the old stamp
+    /// ([`Shard::backend_is`] opens the registry and compares databases), and
+    /// leaving that row in the table would keep the name's meaning dependent on
+    /// a path that may already be gone — which is the bug ADR-0008 closes for
+    /// NEW rows and this folds for OLD ones. Best-effort like
+    /// [`Shard::place_if_absent`], and a no-op write-free in the common case:
+    /// one primary-key read, and an UPDATE only while some row is still stale.
+    pub fn fold_stale_stamp(&self, view: &str) -> Result<(), String> {
+        if self.is_solo() {
+            return Ok(());
+        }
+        let row = match self.read_placement(view)? {
+            Some(r) => r,
+            None => return Ok(()),
+        };
+        if row.meta != self.me().name || !self.is_legacy_stamp(&row.store) {
+            return Ok(());
+        }
+        self.write_placement(view, &self.me().name, &self.store, true)
+    }
+
     /// The verdict for one placement row, as a pure function: the routing RULE
     /// (name match, backend match, dangling row) is testable without a database.
     fn decide(&self, view: &str, row: Option<Placement>) -> Result<Home, String> {
@@ -528,7 +601,7 @@ impl Shard {
             None => return Ok(Home::Mine),
         };
         if row.meta == self.me().name {
-            if !self.store.is_empty() && !row.store.is_empty() && row.store != self.store {
+            if !self.store.is_empty() && !row.store.is_empty() && !self.backend_is(&row.store) {
                 return Err(format!(
                     "view '{view}' is placed on this instance ('{}'), but its tree was created \
                      on backend {} and this process serves {} — fix --meta-store here, or move \
@@ -843,6 +916,25 @@ impl Shard {
     }
 }
 
+/// The stamp a pre-ADR-0008 binary put in the `store` column for a `file:`
+/// registry: the registry's PATH, an address inside one process's `--meta-dir`.
+/// One constant because it is both what the old rows say and what this instance
+/// recognises when reading one back ([`Shard::backend_is`]).
+const LEGACY_STORE_PREFIX: &str = "postgres registry ";
+
+/// The fingerprint of a database book: every instance's credential-free URI, in
+/// book order. ONE function for both ways an operator can name the same book —
+/// a registry file and an inline comma list — is what makes their fingerprints
+/// agree, and therefore what makes a placement row portable between the nodes
+/// that serve it.
+fn book_fingerprint(book: &crate::pg_store::PgBook) -> String {
+    book.instances
+        .iter()
+        .map(|i| redact_authority(&i.uri))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// Whether the placement table exists yet — a read-only catalog probe, no DDL
 /// and no lock, which is what makes it affordable on every routing read.
 fn placement_exists(c: &mut postgres::Client) -> Result<bool, String> {
@@ -893,31 +985,20 @@ fn create_placement(c: &mut postgres::Client) -> Result<(), String> {
 /// Deliberately NOT the URI as configured: `--meta-store` embeds a password and
 /// a placement row is readable by every instance in the deployment (and shows up
 /// in `store.info`), so what belongs in the row is the part that identifies the
-/// databases — scheme, host, port, path — and nothing else. A `file:` registry
-/// contributes its PATH, which is the operator-owned name of the same book.
-// TODO(severity=Medium): that last sentence holds only for a registry the
-// operator NAMED. `MetaServer::serve()` ADOPTS a bare `--meta-store
-// postgres://…` into `<base>/instances.conf`, so for that documented, common
-// spelling the fingerprint carries this process's DATA DIRECTORY: two instances
-// pointed at one database name themselves differently, and one instance started
-// with a different `--meta-dir` renames itself. Measured 2026-11-28 by
-// `tests/shard_routing.rs::a_shorter_sweep_shortens_the_window_a_deposed_instance_holds_the_tree`,
-// where the two nodes report `postgres registry /tmp/grovefs_shard_<a>/instances.conf`
-// and `…/<b>/instances.conf` for the identical URI (the race that case ends with
-// asserts the pair stays one process's).
-// What that costs: after a node's base directory moves, every placement row it
-// wrote names a backend it no longer serves, so `Shard::decide`'s backend branch
-// refuses its OWN views at `M_OPEN` — and `view move --to-meta` back onto that
-// same node early-returns "already placed … nothing to move" without re-stamping
-// `store`, so the repairs left are moving the view to a peer and back, or a
-// hand-written `UPDATE` (both refusal and repair are walked end-to-end in
-// `a_three_node_ring_routes_by_the_row_not_by_adjacency`).
-// The fix is a decision, not a patch: either fingerprint the DATABASE (the
-// registry's control instance, which the ring already resolves once for the
-// placement table's own URI), or let the instance that a row names re-stamp that
-// row when its backend really does hold the tree — the second option has to keep
-// an actual `--meta-store` switch detectable, since that switch is exactly what
-// the branch exists to refuse.
+/// databases — scheme, host, port, path — and nothing else.
+///
+/// A `file:` registry is therefore EXPANDED into the databases it names, which
+/// is what makes the row say something about the BACKEND rather than about this
+/// process's data directory (ADR-0008). Before it, the fingerprint carried the
+/// registry's PATH, and that path is a local coordinate: `MetaServer::serve()`
+/// ADOPTS a bare `--meta-store postgres://…` into `<base>/instances.conf`, so
+/// two instances pointed at one database named themselves differently, and one
+/// instance started with a different `--meta-dir` renamed itself and then
+/// refused every row it had written (`tests/shard_routing.rs::
+/// a_shorter_sweep_shortens_the_window_a_deposed_instance_holds_the_tree
+/// measured the pair on 2026-11-28`). One string per set of databases is also
+/// what makes the two spellings of the same book — registry file and inline
+/// comma list — agree.
 pub fn store_fingerprint(store: &StoreKind) -> String {
     match store {
         // Local disk: no two instances share it, so the fingerprint says what it
@@ -925,7 +1006,16 @@ pub fn store_fingerprint(store: &StoreKind) -> String {
         // refuses a move a SQLite tree cannot survive.
         StoreKind::Sqlite => "sqlite (local)".to_string(),
         StoreKind::Pg(spec) => match spec.strip_prefix("file:") {
-            Some(path) => format!("postgres registry {path}"),
+            Some(path) => match crate::pg_store::expand_store_spec(spec) {
+                // Registry order is book order, so the expansion of one file and
+                // the inline list of the same databases are the same string.
+                Ok(book) => book_fingerprint(&book),
+                // A registry that cannot be read is an error the first
+                // connection reports, loudly. Here, fall back to naming the
+                // path: it is the most informative thing available about a
+                // book we cannot open, and never a silent "unknown".
+                Err(_) => format!("{LEGACY_STORE_PREFIX}{}", path.trim()),
+            },
             None => spec
                 .split(',')
                 .map(str::trim)
@@ -1172,10 +1262,10 @@ mod tests {
     }
 
     /// The fingerprint identifies databases, never credentials: the same store
-    /// seen from two nodes must hash out equal, and a password must not survive
-    /// into the row. (A bare `--meta-store postgres://…` adopted into
-    /// `<base>/instances.conf` is the exception today — see the
-    /// `TODO(severity=Medium)` on [`store_fingerprint`].)
+    /// seen from two nodes must come out equal, and a password must not survive
+    /// into the row. A `file:` registry the process cannot open is the one case
+    /// that still names a path — the read error is the first connection's
+    /// business, and a fingerprint is not allowed to say "unknown".
     #[test]
     fn backend_fingerprint_keeps_hosts_and_drops_secrets() {
         let pg = StoreKind::Pg("postgres://u:s3cret@h1:5432/gfs,postgres://u:ot@h2/gfs".into());
@@ -1184,8 +1274,8 @@ mod tests {
             "postgres://h1:5432/gfs,postgres://h2/gfs"
         );
         assert_eq!(
-            store_fingerprint(&StoreKind::Pg("file:/etc/grovefs/instances.conf".into())),
-            "postgres registry /etc/grovefs/instances.conf"
+            store_fingerprint(&StoreKind::Pg("file:/no-such-dir-adr0008/instances.conf".into())),
+            "postgres registry /no-such-dir-adr0008/instances.conf"
         );
         assert_eq!(store_fingerprint(&StoreKind::Sqlite), "sqlite (local)");
         assert_eq!(
@@ -1193,5 +1283,110 @@ mod tests {
             "postgres://h/db"
         );
         assert_eq!(redact_authority("not-a-uri"), "not-a-uri");
+    }
+
+    /// The point of ADR-0008: the row states the DATABASES, so a registry file
+    /// says exactly what the same book written inline says — wherever on disk
+    /// the file happens to sit. Both halves of the old bug are closed here: two
+    /// instances on one book agreed with each other and disagreed with reality,
+    /// and one instance that moved its `--meta-dir` renamed itself.
+    #[test]
+    fn a_registry_fingerprints_as_its_databases_and_not_as_its_path() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("gfs-fp-{nanos}"));
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        let book = "main = postgres://u:pw@h1:5432/gfs\nteam = postgres://u:pw@h2/gfsteam\n";
+        let a = dir.join("instances.conf");
+        let b = dir.join("nested/instances.conf");
+        std::fs::write(&a, book).unwrap();
+        std::fs::write(&b, book).unwrap();
+        let ra = StoreKind::Pg(format!("file:{}", a.display()));
+        let rb = StoreKind::Pg(format!("file:{}", b.display()));
+        assert_eq!(
+            store_fingerprint(&ra),
+            "postgres://h1:5432/gfs,postgres://h2/gfsteam"
+        );
+        assert_eq!(store_fingerprint(&ra), store_fingerprint(&rb));
+        let inline =
+            StoreKind::Pg("postgres://u:pw@h1:5432/gfs,postgres://u:pw@h2/gfsteam".into());
+        assert_eq!(store_fingerprint(&ra), store_fingerprint(&inline));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An upgrade must not refuse the rows it wrote itself. The older stamp
+    /// names a PATH, and the honest question is what was BEHIND that path: a
+    /// registry listing these same databases is honoured — wherever the file
+    /// sat, which is exactly the moved `--meta-dir` case — while a registry
+    /// listing OTHER databases, an unreadable path, and a SQLite instance
+    /// reading either keep the refusal this branch exists to give.
+    #[test]
+    fn a_pre_convention_row_is_honoured_for_the_databases_it_names() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("gfs-stamp-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let here = dir.join("instances.conf");
+        let there = dir.join("other.conf");
+        std::fs::write(&here, "main = postgres://u:pw@h1:5432/gfs\n").unwrap();
+        std::fs::write(&there, "main = postgres://u:pw@h9:5432/gfs_other\n").unwrap();
+        let spec = "m1=a:1,m2=b:2";
+        let store = "postgres://h1:5432/gfs";
+        let s = Shard::new(
+            spec,
+            Some("m1"),
+            None,
+            "postgres://h/db".into(),
+            store.into(),
+        )
+        .unwrap();
+        let row = |st: &str| {
+            Some(Placement {
+                meta: "m1".into(),
+                store: st.into(),
+            })
+        };
+        let old_here = format!("{LEGACY_STORE_PREFIX}{}", here.display());
+        assert_eq!(
+            s.decide("v", row(&old_here)).unwrap(),
+            Home::Mine,
+            "a row whose registry names this instance's databases was refused"
+        );
+        // ... and it is recognised as STALE, so the mount that serves it folds
+        // the row into the current shape instead of leaving it for an operator.
+        assert!(s.is_legacy_stamp(&old_here), "the old stamp is not marked stale");
+        assert_eq!(s.decide("v", row(store)).unwrap(), Home::Mine);
+        assert!(!s.is_legacy_stamp(store), "a current stamp is not stale");
+        let old_there = format!("{LEGACY_STORE_PREFIX}{}", there.display());
+        let err = s.decide("v", row(&old_there)).unwrap_err();
+        assert!(
+            err.contains("fix --meta-store"),
+            "another book's registry path stopped being a disagreement: {err}"
+        );
+        assert!(
+            s.decide(
+                "v",
+                row(&format!("{LEGACY_STORE_PREFIX}/no-such-dir-adr0008/instances.conf"))
+            )
+            .is_err(),
+            "an unreadable registry was honoured anyway"
+        );
+        let sq = Shard::new(
+            spec,
+            Some("m1"),
+            None,
+            "postgres://h/db".into(),
+            "sqlite (local)".into(),
+        )
+        .unwrap();
+        assert!(
+            sq.decide("v", row(&old_here)).is_err(),
+            "a box with no PG claimed a row written on one"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
