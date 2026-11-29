@@ -533,6 +533,58 @@ where
     }
 }
 
+/// 被循环线程自己那一层接住的 panic 数。进程级，与 [`FRAME_PANICS`] 同理：它回答的是
+/// 「这个进程的挂载循环有没有在吞 panic」。计数点只有 [`note_loop_panic`] 一处，所以一行
+/// 诊断恰好是一次递增（`ADR-0010` 立的记账纪律）。
+///
+/// 与 `FRAME_PANICS` 分开的理由和 `fdRefusals`/`spawnRefusals` 分开一样：两种 panic 的
+/// 损伤面不同——帧 panic 只该掉一条连接，循环 panic 本来会带走那一格上**所有**连接。
+/// 合成一枚数就没法从 `store.info` 分辨是哪一层在炸。
+static LOOP_PANICS: AtomicU64 = AtomicU64::new(0);
+
+/// `store.info` 的 `loopPanics`：本进程的循环线程隔离层接住过多少次 panic。
+pub fn loop_panics() -> u64 {
+    LOOP_PANICS.load(Ordering::Relaxed)
+}
+
+/// 循环侧的一行诊断 + 一次递增。`action` 说的是**这层真做掉了什么**：恢复得动的写
+/// `connection dropped`，只能放弃这一轮的写 `round abandoned`——把没做的修状态写成做了，
+/// 比不接住 panic 更难查。`fd` 在整轮步骤（`sweep`）里没有归属，那时省略这段。
+///
+/// 载荷收的是 `catch_unwind` 那个 `Box` 本身而不是它的引用：`&(dyn Any + Send)` 可以由
+/// 「指向 Box 外层」的引用满足，那时两个 `downcast_ref` 全部失效，诊断就退化成「读不出
+/// 内容」（本轮实跑就是这个形状，见 `panic_payloads_reach_the_log_as_one_line` 补的那一条）。
+///
+/// 单行形状沿用 [`panic_text`]：换行的 panic 载荷会把这一行变成两行，而日志与文档示例
+/// 都按一行抄。返回的就是日志里那个序号（计数唯一处就是这一行）。
+fn note_loop_panic(
+    stage: &str,
+    fd: Option<RawFd>,
+    action: &str,
+    payload: Box<dyn Any + Send>,
+) -> u64 {
+    let n = LOOP_PANICS.fetch_add(1, Ordering::Relaxed) + 1;
+    let at = match fd {
+        Some(f) => format!(" on fd {f}"),
+        None => String::new(),
+    };
+    eprintln!(
+        "meta epoll: loop step {stage}{at} panicked, {action} (caught #{n}): {}",
+        panic_text(payload.as_ref())
+    );
+    n
+}
+
+/// 测试注入点：置 `1` 后，循环线程在**派发某一帧之前**炸一次（自己清零，所以一次注入只
+/// 对应一次 panic 与一行诊断）。产品代码里没有这个形状，被测的是 [`EventLoop::conn_step`]
+/// 那层闸与它后面的「循环还活着」——注入只能放在循环自己的路径上，worker 侧的同类形状
+/// 已经由 `guarded` 那几条用例钉住（`ADR-0009` §1）。
+#[cfg(test)]
+static LOOP_FAULT: AtomicU64 = AtomicU64::new(0);
+/// 只认这个 op 节：用例之外的任何连接都不会发它，所以全局开关不会波及别人。
+#[cfg(test)]
+const LOOP_FAULT_OP: u8 = 0xBB;
+
 impl Pool {
     /// 起 `workers` 条后端 worker。线程创建失败（`EAGAIN`、cgroup 线程数上限）一律上抛，
     /// 不在这里 abort 整个挂载平面。失败时本函数已建好的 sender 随栈退出丢掉，通道一关，
@@ -643,6 +695,10 @@ struct EventLoop {
     shared: Arc<Shared>,
     rt: Arc<MetaRuntime>,
     buf: [u8; READ_CHUNK],
+    /// 测试用：置 `true` 后本循环的 `retire` 在摘订阅登记那一步炸一次。需随循环分，
+    /// 不能是全局量：fd 号码是全进程复用的，别的用例恰好拿到同一个号就会被误伤。
+    #[cfg(test)]
+    sub_fault: bool,
 }
 
 /// 起 `LOOPS` 条循环 + 一档 worker 池，返回循环线程的 join 句柄。
@@ -715,15 +771,30 @@ pub fn spawn(
         let spawned = thread::Builder::new()
             .name(format!("{plane}-loop{id}"))
             .spawn(move || {
-                let mut lp = match EventLoop::new(l, from_gov, id, wake_fd, shared, rt) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        eprintln!("meta epoll: {plane} loop {id} failed to start: {e}");
-                        return;
+                // 最外面这一层护的是「循环线程不该带着一堆连接消失」：线程一死，它已 accept
+                // 的连接再没人应答，而 dup 出来的 listener 仍占着端口（shutdown 只在 stop
+                // 路径上跑）——客户端拿到的是「连上了但永远静默」，正是 `ADR-0010` 花一份
+                // 决策消掉的那个形状。`run` 里的三层闸挡住了可预见的炸点，这里挡的是启动
+                // 本身（`EventLoop::new` 的三个 `?` 之外若真抛了 panic）与没预料到的形状。
+                let body = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+                    let mut lp = match EventLoop::new(l, from_gov, id, wake_fd, shared, rt) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("meta epoll: {plane} loop {id} failed to start: {e}");
+                            return;
+                        }
+                    };
+                    if let Err(e) = lp.run() {
+                        eprintln!("meta epoll: {plane} loop {id} exited: {e}");
                     }
-                };
-                if let Err(e) = lp.run() {
-                    eprintln!("meta epoll: {plane} loop {id} exited: {e}");
+                }));
+                if let Err(payload) = body {
+                    note_loop_panic(
+                        "thread",
+                        None,
+                        "loop stopped for this port; a restart is not attempted",
+                        payload,
+                    );
                 }
             });
         match spawned {
@@ -778,61 +849,128 @@ impl EventLoop {
             shared,
             rt,
             buf: [0u8; READ_CHUNK],
+            #[cfg(test)]
+            sub_fault: false,
         })
     }
 
     fn run(&mut self) -> io::Result<()> {
         loop {
-            // 每轮先试着把预留拿回来：它的价值就在「手上刚好有一只空闲 fd」，而唯一能
-            // 保证这一点的时机是本轮 accept 之前——否则一只刚被释放的 fd 会被一笔正常连接
-            // 花掉，下一笔就拒不动了（实测见 `server_ext::claim_reserve`）。
-            refill_reserve();
-            let n = unsafe {
-                libc::epoll_wait(
-                    self.ep,
-                    self.events.as_mut_ptr(),
-                    self.events.len() as i32,
-                    TICK,
-                )
-            };
-            if n < 0 {
-                let e = last_os();
-                if e.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(e);
+            if !self.tick()? {
+                return Ok(());
             }
-            for i in 0..n as usize {
-                let fd = self.events[i].u64 as RawFd;
-                let bits = self.events[i].events;
-                if fd == self.listen_fd {
-                    self.accept();
-                    continue;
-                }
-                if fd == self.wake_fd {
-                    drain_eventfd(fd);
-                    continue;
-                }
-                let err_hup = bits & (libc::EPOLLHUP as u32 | libc::EPOLLERR as u32) != 0;
-                let readable = bits & libc::EPOLLIN as u32 != 0 || err_hup;
-                let writable = bits & libc::EPOLLOUT as u32 != 0;
-                // 一条事件里读写可能同时成立（HUP + 还有东西要写）：先写后读，写的失败
-                // 不该掩盖读侧的收尾判定。
-                if writable {
-                    self.on_writable(fd);
-                }
-                if readable && self.conns.contains_key(&fd) {
-                    self.on_readable(fd);
-                }
+        }
+    }
+
+    /// 一轮，带整轮兜底（层 3）。`false` = 本循环该收摊（停机路径已走完）。
+    ///
+    /// 放弃一轮不会留下无人负责的连接：`epoll_wait` 是电平触发，没处理完的事件下一轮还会
+    /// 报回来，`TICK=200ms` 就是重试间隔。这层存在的意义只有一件——线程不死。
+    fn tick(&mut self) -> io::Result<bool> {
+        match panic::catch_unwind(panic::AssertUnwindSafe(|| self.tick_inner())) {
+            Ok(r) => r,
+            Err(payload) => {
+                note_loop_panic("round", None, "abandoned; the loop continues", payload);
+                Ok(true)
             }
-            self.flush_dirty();
-            self.sweep();
-            // 停机检查放在轮末：`epoll_wait` 的超时是 TICK=200ms，所以一次 `stop()`
-            // 最迟 200ms 内被看见，不需要额外的唤醒通道。生产里没人置这个标志，付出
-            // 只是每轮一次 relaxed 级别的原子读。
-            if self.rt.stopping() {
-                return self.shutdown();
+        }
+    }
+
+    fn tick_inner(&mut self) -> io::Result<bool> {
+        // 每轮先试着把预留拿回来：它的价值就在「手上刚好有一只空闲 fd」，而唯一能
+        // 保证这一点的时机是本轮 accept 之前——否则一只刚被释放的 fd 会被一笔正常连接
+        // 花掉，下一笔就拒不动了（实测见 `server_ext::claim_reserve`）。
+        refill_reserve();
+        let n = unsafe {
+            libc::epoll_wait(
+                self.ep,
+                self.events.as_mut_ptr(),
+                self.events.len() as i32,
+                TICK,
+            )
+        };
+        if n < 0 {
+            let e = last_os();
+            if e.kind() == io::ErrorKind::Interrupted {
+                return Ok(true);
             }
+            return Err(e);
+        }
+        // `epoll_wait` 的返回上界本来就是 `events.len()`；取 min 是把「下面的下标不会越界」
+        // 写死，而不是依赖一个内核约定。
+        for i in 0..(n as usize).min(self.events.len()) {
+            let fd = self.events[i].u64 as RawFd;
+            let bits = self.events[i].events;
+            if fd == self.listen_fd {
+                self.round_step("accept", Some(fd), |s| s.accept());
+                continue;
+            }
+            if fd == self.wake_fd {
+                drain_eventfd(fd);
+                continue;
+            }
+            let err_hup = bits & (libc::EPOLLHUP as u32 | libc::EPOLLERR as u32) != 0;
+            let readable = bits & libc::EPOLLIN as u32 != 0 || err_hup;
+            let writable = bits & libc::EPOLLOUT as u32 != 0;
+            // 一条事件里读写可能同时成立（HUP + 还有东西要写）：先写后读，写的失败
+            // 不该掩盖读侧的收尾判定。
+            if writable {
+                self.conn_step("write", fd, |s| s.on_writable(fd));
+            }
+            if readable && self.conns.contains_key(&fd) {
+                self.conn_step("read", fd, |s| s.on_readable(fd));
+            }
+        }
+        self.flush_dirty();
+        self.round_step("sweep", None, |s| s.sweep());
+        // 停机检查放在轮末：`epoll_wait` 的超时是 TICK=200ms，所以一次 `stop()`
+        // 最迟 200ms 内被看见，不需要额外的唤醒通道。生产里没人置这个标志，付出
+        // 只是每轮一次 relaxed 级别的原子读。
+        if self.rt.stopping() {
+            // 收摊也在这层之内：`shutdown` 中途真炸了，下一轮还会走到这里重试（逐条
+            // `retire` 对已摘掉的连接是 no-op，见该方法上的说明）。
+            self.shutdown()?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// 层 1：按 fd 的一步（读 / 写 / 排脏里的单个连接）。
+    ///
+    /// 这一格的损伤范围就是那一条连接，所以恢复动作也是现成的那一条：`retire` —— 它是
+    /// 唯一把两份表与订阅登记一起摘掉的入口，摘完之后 fd 关闭、对端拿到 RST。比「接住
+    /// 之后继续跑」可证，正是 `ADR-0009` §6 当时缺的那一句：那里担心的是循环的 fd 表与
+    /// wake 对已经不一致，而按 fd 收口后这两样都不需要猜。
+    ///
+    /// 恢复动作自己再炸就往上交给层 3；那种形状在单测里被 `retire` 的顺序钉住（见
+    /// [`EventLoop::retire`]），所以一次事件仍然只对应一行诊断。
+    fn conn_step<F>(&mut self, stage: &str, fd: RawFd, f: F)
+    where
+        F: FnOnce(&mut Self),
+    {
+        let Err(payload) = panic::catch_unwind(panic::AssertUnwindSafe(|| f(self))) else {
+            return;
+        };
+        let action = if self.conns.contains_key(&fd) {
+            self.retire_fd(fd);
+            "connection dropped"
+        } else {
+            // fd 已不在本循环手上：可能刚被 worker 判死收走，也可能这一格根本没拿到过它。
+            // 那种情况下写「connection dropped」就是假账，所以分开报。
+            "nothing of ours left to drop"
+        };
+        note_loop_panic(stage, Some(fd), action, payload);
+    }
+
+    /// 层 2：没有单一 fd 归属的一步（`accept`、`sweep`）。炸在这一格里修不了什么状态，
+    /// 所以只记账并继续下一轮——两样工作下一轮都会重做（listen fd 电平触发，backlog 还在；
+    /// `sweep` 每轮从头算一遍 deadline），放弃一轮不会留下无人负责的连接。
+    fn round_step<F>(&mut self, stage: &str, fd: Option<RawFd>, f: F)
+    where
+        F: FnOnce(&mut Self),
+    {
+        if let Err(payload) = panic::catch_unwind(panic::AssertUnwindSafe(|| f(self))) {
+            note_loop_panic(stage, fd, "round abandoned; the loop continues", payload);
         }
     }
 
@@ -1011,6 +1149,11 @@ impl EventLoop {
         }
         let mut drop_now = false;
         for (op, body) in frames {
+            #[cfg(test)]
+            if op == LOOP_FAULT_OP && LOOP_FAULT.swap(0, Ordering::Relaxed) == 1 {
+                // 注入点就在循环自己的派发前——跳不过 `conn_step`，因为调用方就是它。
+                panic!("the loop thread blew up between taking a frame and dispatching it");
+            }
             if !self.dispatch(&c, op, body) {
                 drop_now = true;
                 break;
@@ -1152,6 +1295,14 @@ impl EventLoop {
         }
     }
 
+    /// 排脏：逐条过层 1（[`EventLoop::one_dirty`]）。
+    ///
+    /// 外层这一次兜底护的是另一件事：本轮要排的号码已从 `dirty` 里 `take` 走，如果循环在
+    /// 两格之间炸掉（只剩「恢复动作自己再炸」这一条路，见 [`EventLoop::conn_step`]），那
+    /// 批没跑完的号码不能跟着 `pending` 一起丢——应答已经压在连接队列里了，没人再排就
+    /// 永远不出去，现象和 `ADR-0010` 修掉的「连上却等不到应答」同形。所以按下标走，炸的
+    /// 时候知道断在哪一格，把剩下的原样放回脏队列（下一轮 `poke` 不必重发，本循环每轮都
+    /// 会再排一次）。
     fn flush_dirty(&mut self) {
         let pending = {
             let mut g = locked(&self.shared.dirty[self.id]);
@@ -1160,24 +1311,48 @@ impl EventLoop {
             }
             std::mem::take(&mut *g)
         };
-        for fd in pending {
-            let Some(c) = self.conns.get(&fd).cloned() else {
-                continue;
-            };
-            if locked(&c.inner).out.is_empty() {
-                // 判死且已写干净：收尾。
-                if locked(&c.inner).dying {
-                    self.retire(&c);
-                }
-                continue;
+        let mut at = 0usize;
+        let caught = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            while at < pending.len() {
+                let fd = pending[at];
+                at += 1;
+                self.conn_step("dirty", fd, |s| s.one_dirty(fd));
             }
-            if !self.flush(&c) {
+        }));
+        if let Err(payload) = caught {
+            if at < pending.len() {
+                let left = pending.len() - at;
+                locked(&self.shared.dirty[self.id]).extend_from_slice(&pending[at..]);
+                note_loop_panic(
+                    "dirty flush",
+                    None,
+                    &format!("round abandoned; {left} unflushed fds re-queued"),
+                    payload,
+                );
+            } else {
+                note_loop_panic("dirty flush", None, "round abandoned", payload);
+            }
+        }
+    }
+
+    /// 脏队列里的一格：能写就写，写干了且已判死就收尾。
+    fn one_dirty(&mut self, fd: RawFd) {
+        let Some(c) = self.conns.get(&fd).cloned() else {
+            return;
+        };
+        if locked(&c.inner).out.is_empty() {
+            // 判死且已写干净：收尾。
+            if locked(&c.inner).dying {
                 self.retire(&c);
-                continue;
             }
-            if self.sync_interest(&c).is_err() {
-                self.retire(&c);
-            }
+            return;
+        }
+        if !self.flush(&c) {
+            self.retire(&c);
+            return;
+        }
+        if self.sync_interest(&c).is_err() {
+            self.retire(&c);
         }
     }
 
@@ -1225,6 +1400,11 @@ impl EventLoop {
     /// 摘掉一条连接：两份表里去掉、订阅登记摘掉，然后靠 `Arc` 关 fd。
     /// 先摘全局表再动别的，是为了让并发的 worker 写出立刻变成「无处可去」，而不是写进一
     /// 条即将关闭的连接。
+    ///
+    /// 顺序也是层 1 能拿它当恢复动作的原因：前两步不可失败（`HashMap::remove` 不分配），
+    /// 第三步是唯一可炸的（`subs_remove` 走跨连接共享的注册表），它单独包了一层 `catch`，
+    /// 所以无论它有没有炸，下面的 `force_close` 都会跑到——fd 必有去处、对端必有信号。留在
+    /// 注册表里的那一项指向的是一条已关的连接，代价比「fd 泄漏 + 客户端永久挂起」小得多。
     fn retire(&mut self, c: &Conn) {
         let fd = c.fd;
         if self.conns.remove(&fd).is_none() {
@@ -1232,13 +1412,34 @@ impl EventLoop {
         }
         locked(&self.shared.conns).remove(&fd);
         let sub = locked(&c.inner).sub.clone();
-        if let Some((id, buckets)) = sub {
-            super::server_ext::subs_remove(&self.rt, id, &buckets);
+        let unsub = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            #[cfg(test)]
+            if self.sub_fault {
+                panic!("the unsubscribe step blew up while retiring fd {fd}");
+            }
+            if let Some((id, buckets)) = sub {
+                super::server_ext::subs_remove(&self.rt, id, &buckets);
+            }
+        }));
+        if let Err(payload) = unsub {
+            note_loop_panic(
+                "unsubscribe",
+                Some(fd),
+                "subscription entry left behind; socket closed anyway",
+                payload,
+            );
         }
         // 没写完的字节不再强求：`SO_LINGER { onoff=1, linger=0 }` 让 close 发 RST 而不是
         // FIN，既不泄漏 fd，也不会让对端把「半截帧 + 优雅关闭」当成一个可用应答
         // （那会伪装成协议错误）。今天往已关 socket 写也会丢这一帧，形状相同。
         c.force_close();
+    }
+
+    /// 按 fd 摘掉一条连接（层 1 的恢复动作）。号码不在本循环手上就等于没这回事。
+    fn retire_fd(&mut self, fd: RawFd) {
+        if let Some(c) = self.conns.get(&fd).cloned() {
+            self.retire(&c);
+        }
     }
 }
 
@@ -1447,6 +1648,16 @@ mod tests {
         let text = panic_text(odd.as_ref());
         assert!(text.starts_with("<panic payload"), "{text}");
         assert!(!text.contains('\n'), "{text}");
+
+        // 真实 `panic!` 的载荷，不是手工装的 `Box`：两扇门拿到的就是这一种。上面三条
+        // 各自都能 `Box::new(...)` 进对应的分支，所以它们测不出「把 `&Box<dyn Any + Send>`
+        // 当成载荷交进去」——那种写法在类型上能过（自动 coerce 成 `&dyn Any + Send`），但
+        // vtable 指向外层 `Box`，两个 `downcast_ref` 全失败，诊断就只剩
+        // 「读不出内容」。本轮实跑到的就是这个形状（`note_loop_panic` 的签名因此收
+        // `Box` 本身）。
+        let real = panic::catch_unwind(|| panic!("the plane blew up at frame {n}", n = 7))
+            .expect_err("a panicking closure must not return");
+        assert_eq!(panic_text(real.as_ref()), "the plane blew up at frame 7");
     }
 
     fn frame(op: u8, body: &[u8]) -> Vec<u8> {
@@ -1526,5 +1737,324 @@ mod tests {
             TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_err(),
             "{addr} still accepts connections after the loops returned"
         );
+    }
+
+    /// 一条能单独驱动的循环：真 listener、真 epoll fd、真已连上的客户端，但不起线程也不建
+    /// worker 池——层 1/层 2 的用例测的是循环侧的那两扇门，派发不在里面。返回的 `Shared`
+    /// 用来断「共享表里的登记也一起收干净」（那正是 `ADR-0009` §6 担心的不一致状态），
+    /// `client` 必须被调用方活着持有：它一 drop，服务端那份就得到 EOF。
+    fn solo_loop(base: &std::path::Path) -> (EventLoop, Arc<Shared>, TcpStream) {
+        let (raw, _stop) = super::super::server_ext::test_rt_stoppable(base);
+        let rt = Arc::new(raw);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let shared = Arc::new(Shared {
+            conns: Mutex::new(HashMap::new()),
+            dirty: (0..LOOPS).map(|_| Mutex::new(Vec::new())).collect(),
+            wakes: (0..LOOPS).map(|_| ev_wake().unwrap()).collect(),
+            next_id: AtomicU64::new(1),
+            pool: Pool {
+                tx: Vec::new(),
+                rr: AtomicU64::new(0),
+            },
+        });
+        let wake = shared.wakes[0];
+        let mut lp = EventLoop::new(listener, false, 0, wake, shared.clone(), rt).unwrap();
+        // `accept` 走的是产品代码（不造假 fd）；backlog 入队正常上比 connect 返回晚不到
+        // 一个调度点，重试只是不让本用例变成flake。
+        for _ in 0..100 {
+            lp.accept();
+            if !lp.conns.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!lp.conns.is_empty(), "the pending connection never reached accept");
+        (lp, shared, client)
+    }
+
+    /// 层 1：循环线程在一条连接上炸，只该带走这一条连接。
+    ///
+    /// 这里钉的是三件事：两份表都认不出这个 fd 了、对端拿到的是 RST 而不是「永远静默」、
+    /// 以及调用方（循环本体）不会跟着死——最后一项在层 1 的形状里就是「本函数返回了」，
+    /// 真线程版本的同一件事由 `the_plane_keeps_serving_after_the_loop_itself_panics` 钉。
+    #[test]
+    fn a_panic_in_a_loop_step_drops_exactly_that_connection() {
+        let dir = tempfile::Builder::new()
+            .prefix("yf_loop_step_")
+            .tempdir()
+            .unwrap();
+        let (mut lp, shared, mut client) = solo_loop(dir.path());
+        let fd = *lp.conns.keys().next().unwrap();
+        let before = loop_panics();
+
+        lp.conn_step("read", fd, |_| {
+            panic!("the loop thread blew up while reading a frame")
+        });
+
+        assert!(!lp.conns.contains_key(&fd), "the local fd table still knows it");
+        assert!(
+            !locked(&shared.conns).contains_key(&fd),
+            "the shared registry still knows it: a worker could still write to a dead fd"
+        );
+        assert!(
+            loop_panics() > before,
+            "the caught panic was silent: no counter, no line, nothing an operator can act on"
+        );
+        // 对端必须拿到信号。读超时设上，否则「没被收走」会表现为永久阻塞而不是失败。
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut sink = [0u8; 8];
+        match client.read(&mut sink) {
+            Ok(n) => panic!("the dropped connection answered {n} bytes"),
+            Err(e) => assert_eq!(
+                e.kind(),
+                io::ErrorKind::ConnectionReset,
+                "a dropped connection must reset its peer, not hang it"
+            ),
+        }
+        // 恢复动作不碰别人：一个空表的循环仍然可用。
+        let mut ran = false;
+        lp.conn_step("read", 12345, |s| {
+            ran = true;
+            let _ = s;
+        });
+        assert!(ran, "the gate must stay transparent on a clean step");
+    }
+
+    /// 层 2：没有单一 fd 归属的一格（`accept`、`sweep`）只记账，不假装修状态。
+    #[test]
+    fn a_panic_in_a_round_step_leaves_the_loop_running() {
+        let dir = tempfile::Builder::new()
+            .prefix("yf_loop_round_")
+            .tempdir()
+            .unwrap();
+        let (mut lp, _shared, _client) = solo_loop(dir.path());
+        let live = lp.conns.len();
+        let before = loop_panics();
+
+        lp.round_step("sweep", None, |_| panic!("the timeout sweep blew up"));
+
+        assert!(loop_panics() > before);
+        assert_eq!(
+            lp.conns.len(),
+            live,
+            "an abandoned round must not pretend it retired anything"
+        );
+        // 下一轮照常：这一层的承诺是「循环继续」，不是「什么都没发生」。
+        let mut ran = 0;
+        lp.round_step("sweep", None, |s| {
+            ran += 1;
+            let _ = s;
+        });
+        assert_eq!(ran, 1, "a clean round must still run after a caught panic");
+    }
+
+    /// `retire` 可作为层 1 的恢复动作，靠的是它自己的顺序：订阅登记那一步炸了也必须走到
+    /// `force_close`——fd 必有去处、对端必有信号。留下的是注册表里一项指向已关连接的条目，
+    /// 那个代价比「fd 泄漏 + 客户端永久挂起」小。
+    ///
+    /// 走 `retire_fd` 而不是 `retire`：层 1 手里也只有 fd，而且调用方的那份 `Arc` 一 live，
+    /// socket 就还不会关（那不是产品缺陷，是 `Arc` 的语义），本用例要测的正是「没人持着
+    /// 这条连接时，它确实被关掉了」。
+    #[test]
+    fn retiring_still_closes_the_socket_when_the_unsubscribe_step_panics() {
+        let dir = tempfile::Builder::new()
+            .prefix("yf_loop_retire_")
+            .tempdir()
+            .unwrap();
+        let (mut lp, shared, mut client) = solo_loop(dir.path());
+        let fd = *lp.conns.keys().next().unwrap();
+        lp.sub_fault = true;
+        let before = loop_panics();
+
+        lp.retire_fd(fd);
+        lp.sub_fault = false;
+
+        assert!(
+            loop_panics() > before,
+            "the swallowed unsubscribe panic must be counted, not hidden"
+        );
+        assert!(!lp.conns.contains_key(&fd));
+        assert!(!locked(&shared.conns).contains_key(&fd));
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut sink = [0u8; 8];
+        let e = client
+            .read(&mut sink)
+            .expect_err("the socket must be closed even though the unsubscribe step blew up");
+        assert_eq!(e.kind(), io::ErrorKind::ConnectionReset);
+    }
+
+    /// 记账纪律：计数只有一个入口（[`note_loop_panic`]），所以日志里的 `caught #<n>`
+    /// 就是计数器值本身。与 `ADR-0009` 对 `framePanics`、`ADR-0010` 对 `fdRefusals` 要求的
+    /// 是同一件事。
+    ///
+    /// 「至少 +1」而不是「恰好 +1」：本枚计数器是进程量，而同进程并行的其他几条循环用例
+    /// 也在加它（与 [`FRAME_PANICS`] 那几条用例同一条纪律）。能断死的只有「只有一个入口」
+    /// 这一件：那由编译器保证——没有其他写 `LOOP_PANICS` 的地方。
+    #[test]
+    fn each_loop_panic_moves_the_counter_it_is_logged_under() {
+        let payload: Box<dyn Any + Send> = Box::new("one step blew up");
+        let a = note_loop_panic("read", Some(7), "connection dropped", payload);
+        let b = note_loop_panic(
+            "sweep",
+            None,
+            "round abandoned",
+            Box::new("the sweep blew up"),
+        );
+        assert!(b > a, "loop ordinals never go backwards");
+        assert!(
+            loop_panics() >= b,
+            "the ordinal handed to the log line must come from the same counter `store.info` reports"
+        );
+    }
+
+    /// 端到端：真循环 + 真 worker 池 + 真 socket，循环线程自己炸一次之后，平面照服。
+    ///
+    /// 与 `the_plane_keeps_serving_after_one_connection_panics` 的区别正在「谁的线程」：
+    /// 那一条测的是 worker 侧（`guarded`），这一条的注入点在循环侧的 `on_readable` 里，
+    /// 所以它钉的是层 1 的闸加「循环没退出」。最后那个 `join().unwrap()` 是关键：线程
+    /// 带 panic 退出会让 `join` 返回 `Err`，那时 unwrap 自己就FAIL。
+    #[test]
+    fn the_plane_keeps_serving_after_the_loop_itself_panics() {
+        let dir = tempfile::Builder::new()
+            .prefix("yf_loop_plane_")
+            .tempdir()
+            .unwrap();
+        let (raw, stop) = super::super::server_ext::test_rt_stoppable(dir.path());
+        let rt = Arc::new(raw);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let step: Step = Arc::new(|_rt, h, _op, _body| {
+            h.push(b"pong".to_vec());
+            Ok(())
+        });
+        let joins = spawn(&listener, false, rt.clone(), step).unwrap();
+        drop(listener);
+        let before = loop_panics();
+
+        LOOP_FAULT.store(1, Ordering::Relaxed);
+        let mut bad = TcpStream::connect(addr).unwrap();
+        bad.write_all(&frame(LOOP_FAULT_OP, b"")).unwrap();
+        bad.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut sink = [0u8; 32];
+        loop {
+            match bad.read(&mut sink) {
+                // FIN 与 RST 都算「这条被收走了」：两者都不是静默挂起。
+                Ok(0) => break,
+                Ok(n) => panic!(
+                    "the connection whose loop step panicked answered {n} bytes; the fault never fired"
+                ),
+                Err(e) => match e.kind() {
+                    io::ErrorKind::ConnectionReset => break,
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => assert!(
+                        Instant::now() < deadline,
+                        "the panicking connection was never dropped: it neither answered nor closed"
+                    ),
+                    other => panic!("unexpected failure reading the panicked connection: {other}"),
+                },
+            }
+        }
+        LOOP_FAULT.store(0, Ordering::Relaxed);
+        // 计数要等：层 1 先把连接收走再写那行诊断（「connection dropped」得在事情真
+        // 发生了之后说），所以对端拿到 RST 时，循环可能还没来得及递增。
+        let seen = Instant::now() + Duration::from_secs(10);
+        while loop_panics() <= before && Instant::now() < seen {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            loop_panics() > before,
+            "the loop swallowed a panic without counting it"
+        );
+
+        // 循环还活着：新连接能拿答，而且连着两次——第一次可能刚好落在另一条循环上。
+        let mut good = TcpStream::connect(addr).unwrap();
+        good.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        for i in 0..2 {
+            good.write_all(&frame(0x01, b"")).unwrap();
+            let n = good
+                .read(&mut sink)
+                .unwrap_or_else(|e| panic!("healthy request #{i} got no answer: {e}"));
+            assert_eq!(&sink[..n], b"pong", "healthy request #{i} went unanswered");
+        }
+
+        stop.stop();
+        for j in joins {
+            j.join()
+                .expect("a loop thread died instead of being caught by its gates");
+        }
+        assert!(
+            TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_err(),
+            "{addr} still accepts connections after the loops returned"
+        );
+    }
+
+    /// 与 `conn_step` 同形的直调：只少了那一层 `catch_unwind`。基准的 `bare` 臂走它，
+    /// 是为了两臂除了闸本身以外逐字节相同（同样是一个泛型 `FnOnce` 的调用，不会被内联
+    /// 成不同的形状）。
+    fn bare_step<F: FnOnce(&mut EventLoop)>(s: &mut EventLoop, _stage: &str, _fd: RawFd, f: F) {
+        f(s);
+    }
+
+    /// 参照列（`#[ignore]`，不进板子的断言计数）：循环侧这道闸每事件的净代价。
+    ///
+    /// 两臂在同一构建里交错取趟：`guarded` 走 [`EventLoop::conn_step`]（一步不炸），
+    /// `bare` 走 [`bare_step`]。所以量的是「一层带毒也照跑的 `catch_unwind`」在
+    /// 无 panic 路径上的代价，而不是两台机器的差别。数字只与当轮其他读数放在一起才有
+    /// 意义，所以不进回归门。
+    #[test]
+    #[ignore]
+    fn the_loop_gate_costs_what_a_clean_step_does_not() {
+        let dir = tempfile::Builder::new()
+            .prefix("yf_loop_gate_cost_")
+            .tempdir()
+            .unwrap();
+        let (mut lp, _shared, _client) = solo_loop(dir.path());
+        let fd = *lp.conns.keys().next().unwrap();
+        const N: u32 = 2_000_000;
+        let mut g = Vec::new();
+        let mut b = Vec::new();
+        for pass in 0..3 {
+            // 交错取趟：先跑的那一臂不会独占热的分支预测与页表。
+            for _ in 0..N {
+                lp.conn_step("bench", fd, |s| { std::hint::black_box(&s); });
+            }
+            let tg = Instant::now();
+            for _ in 0..N {
+                lp.conn_step("bench", fd, |s| { std::hint::black_box(&s); });
+            }
+            let guarded = tg.elapsed().as_nanos() as f64 / N as f64;
+            for _ in 0..N {
+                bare_step(&mut lp, "bench", fd, |s| { std::hint::black_box(&s); });
+            }
+            let tb = Instant::now();
+            for _ in 0..N {
+                bare_step(&mut lp, "bench", fd, |s| { std::hint::black_box(&s); });
+            }
+            let bare = tb.elapsed().as_nanos() as f64 / N as f64;
+            let delta = guarded - bare;
+            g.push(guarded);
+            b.push(bare);
+            println!(
+                "GATE :: pass{pass} guarded={guarded:.3} ns/event bare={bare:.3} ns/event delta={delta:+.3} ns",
+            );
+        }
+        g.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        b.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        let d = g[1] - b[1];
+        println!(
+            "GATE :: SUMMARY guarded={} ns bare={} ns delta={:+} ns (n={N}/趟, 3 趟中位)",
+            g[1],
+            b[1],
+            d,
+        );
+        // 判据不是「代价小于某个数」而是「代价可分辨」：分辨不出就不必要拿它当门。
+        // 中位数必须落在同一量级上，否则这台机器本轮不宜取数（整板还在跑就会把两臂
+        // 拉开），这里故意不打 FAIL 而是让读数自己说话。
+        assert!(lp.conns.contains_key(&fd), "the bench step must not touch the connection");
     }
 }

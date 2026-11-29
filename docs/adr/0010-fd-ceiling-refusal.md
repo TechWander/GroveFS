@@ -68,7 +68,7 @@
 3. **不保证公平**：同一时刻排进 backlog 的几条，谁落在窗口里谁先被拒。拒绝的语义是「明确说不」，不是「按到达顺序说不」。
 4. **`spawnRefusals` 的路径没被任何测试跑到**。§1.5 那段（`thread::Builder::spawn` 失败 → RST + 计数）在 128 fd / 46 连接的现场不会出现（先撞的是 fd 墙），本轮既没造出线程预算的墙，也没测它。它是形状上的对称补齐，不是实测过的闸。
 5. **未测**：PG / treedb 后端下的新连接成本（§4 只测 SQLite 后端）；真实 FUSE 挂载在低 `LimitNOFILE` 下的整机形状（本项测的是 meta-server 的 accept 路径与握手，不是 `cp -r` 那种负载）；data-server 面的 fd 撞满（那里每请求要开 block 文件，墙的位置与手法都不同，属另一份决策）；串行档「只 `connect`+`close`」的空转分辨力（§4 末）。
-6. **`docs/adr/0009` §6 第二条（循环线程自身没有同构的 panic 隔离）本份不动**。§1.5 只把 `spawn` 失败这一种循环内错误接住了；`accept`/读帧/切帧/flush 里抛出的 panic 仍会让那条循环退出。
+6. **`docs/adr/0009` §6 第二条（循环线程自身没有同构的 panic 隔离）本份不动**。§1.5 只把 `spawn` 失败这一种循环内错误接住了；`accept`/读帧/切帧/flush 里抛出的 panic 仍会让那条循环退出。（此条已于同日的 `docs/adr/0011-epoll-loop-panic-isolation.md` 闭合：循环侧现在按 fd / 按轮 / 按线程分三层接住，并把接住的次数进 `store.info` 的 `loopPanics`。）
 
 ## 7. 被否决的方案
 

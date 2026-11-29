@@ -2263,6 +2263,26 @@ fn frame_panics_report() -> Option<u64> {
     }
 }
 
+/// How many times this process's *loop-side* isolation layer caught a panic in the
+/// event loop itself (accept / read / write / sweep), as opposed to in a worker's
+/// frame dispatch (`framePanics`). The two are separate because the blast radius
+/// is separate: an uncaught frame panic costs one connection's answer, an
+/// uncaught loop panic costs every connection that loop was holding — while the
+/// port stays bound and the peer just waits.
+///
+/// Same `null` rule as [`frame_panics_report`]: shapes with no epoll plane have
+/// no loop thread to guard, and reporting `0` there would be a different lie.
+fn loop_panics_report() -> Option<u64> {
+    #[cfg(all(feature = "native", target_os = "linux"))]
+    {
+        Some(super::epoll::loop_panics())
+    }
+    #[cfg(not(all(feature = "native", target_os = "linux")))]
+    {
+        None
+    }
+}
+
 // --- REFUSALS AT A RESOURCE LIMIT -----------------------------------------
 //
 // Two limits can be spent at the exact moment the kernel hands over a new
@@ -4035,6 +4055,10 @@ fn control_dispatch(
                 // happened; the counter and the one-line-per-panic log entry
                 // name the same events, so each proves the other.
                 "framePanics": frame_panics_report(),
+                // Same fact for the loop thread itself rather than a worker: the
+                // line on stderr names the step and the fd, this number says
+                // whether the plane ever caught one. See `loop_panics_report`.
+                "loopPanics": loop_panics_report(),
                 // Did the plane refuse new connections instead of leaving them
                 // unanswered? These two are the same fact `framePanics` is for
                 // panics: one line on stderr per event naming the cause, and a
