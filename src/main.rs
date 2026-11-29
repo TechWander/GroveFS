@@ -211,6 +211,13 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+// The variant-size lint is deliberately OFF for this enum: its variants are
+// `clap` DERIVE targets, and the fix it proposes (boxing whole fields such as
+// `Box<Option<PathBuf>>`) is not something clap's derive can populate. The size
+// is also paid exactly once — one `Cmd` per process, built while parsing argv —
+// so boxing would trade an unmeasurable dispatch struct for a heap hop on every
+// read of the option, and buy nothing a CLI process could notice.
+#[allow(clippy::large_enum_variant)]
 enum Cmd {
     /// Mount a view at a mountpoint (detaches into the background by default).
     ///
@@ -5314,7 +5321,7 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
                         ui::success(&format!(
                             "removed base view '{name}' from {uri}: schema dropped with {}, {} no longer held by any view{}",
                             ui::plural(rep.entries as usize, "name", "names"),
-                            ui::plural(rep.unbooked as usize, "object", "objects"),
+                            ui::plural(rep.unbooked, "object", "objects"),
                             if rep.still_held > 0 {
                                 format!(", {} still held by other views", rep.still_held)
                             } else {
@@ -5325,11 +5332,11 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
                             Some(e) => ui::note(&format!(
                                 "cannot open data root {} to free {}: {e} — the schema and its bookings are gone and those refs are unreferenced now; free them through the data-server or a mount",
                                 droot.display(),
-                                ui::plural(rep.unbooked as usize, "object", "objects")
+                                ui::plural(rep.unbooked, "object", "objects")
                             )),
                             None => ui::info(&format!(
                                 "{} freed from {}, {} not found under that data root (wrong --data-dir? they live on another store), {} could not be freed",
-                                ui::plural(freed as usize, "object", "objects"),
+                                ui::plural(freed, "object", "objects"),
                                 droot.join("blocks").display(),
                                 missing,
                                 failed
@@ -5397,7 +5404,7 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
                         "removed base view '{name}': {} gone, {} dropped, {} freed from {}, {} still held by other views{}{}",
                         ui::plural(rm.nodes as usize, "node", "nodes"),
                         ui::plural(rm.blob_refs.len(), "blob reference", "blob references"),
-                        ui::plural(freed as usize, "object", "objects"),
+                        ui::plural(freed, "object", "objects"),
                         droot.join("blocks").display(),
                         stayed,
                         if missing > 0 {
@@ -5414,7 +5421,7 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
                     if missing > 0 {
                         ui::note(&format!(
                             "{} {} NOT deleted — re-run with --data-dir pointing at the store that holds them (default: this metadata root)",
-                            ui::plural(missing as usize, "unreferenced blob", "unreferenced blobs"),
+                            ui::plural(missing, "unreferenced blob", "unreferenced blobs"),
                             if missing == 1 { "was" } else { "were" }
                         ));
                     }
@@ -6153,7 +6160,7 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
                                 ui::Cell::accent(&r.id),
                                 ui::Cell::muted(r.owner.as_deref().unwrap_or("-")),
                                 ui::Cell::new(&r.label),
-                                ui::Cell::muted(r.scope.to_string()),
+                                ui::Cell::muted(&r.scope),
                                 ui::Cell::new(r.view.as_deref().unwrap_or("<any>")),
                                 ui::Cell::muted(if r.ro { "ro" } else { "rw" }),
                                 ui::Cell::muted(short_time(&r.created_at)),
@@ -6492,7 +6499,7 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
                     if dry_run {
                         ui::info(&format!(
                             "apikey purge --dry-run: {} in {where_keys} are older than {cutoff} — nothing was deleted",
-                            ui::plural(older as usize, "audit row", "audit rows")
+                            ui::plural(older, "audit row", "audit rows")
                         ));
                         if older > 0 {
                             ui::hint(&format!(
@@ -6502,7 +6509,7 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         ui::success(&format!(
                             "apikey purged: {} older than {cutoff} deleted from {where_keys} (the count was {older} when the cut began)",
-                            ui::plural(deleted as usize, "audit row", "audit rows")
+                            ui::plural(deleted, "audit row", "audit rows")
                         ));
                         ui::note(
                             "this is the trail `grovefs apikey calls` reads: what is gone cannot be listed again",
@@ -7490,10 +7497,7 @@ fn gc_writer_reason(name: &str, mbase: &Path, views: &[String]) -> Option<String
     if views.iter().any(|v| v == name) {
         return Some("writable view tree".to_string());
     }
-    let slot = match grovefs::meta::find_def_slot(mbase, name) {
-        Some(s) => s,
-        None => return None,
-    };
+    let slot = grovefs::meta::find_def_slot(mbase, name)?;
     if !slot.is_file() {
         return None;
     }
@@ -7696,9 +7700,9 @@ fn print_gc_report(rep: &grovefs::gc::Report, rec: Option<&grovefs::gc::Reclaime
             format!(
                 "{} · {} · {}",
                 ui::plural(rep.views.len(), "tree", "trees"),
-                ui::plural(rep.refs as usize, "referenced key", "referenced keys"),
+                ui::plural(rep.refs, "referenced key", "referenced keys"),
                 ui::plural(
-                    rep.striped_layouts as usize,
+                    rep.striped_layouts,
                     "striped layout",
                     "striped layouts"
                 )
@@ -7713,7 +7717,7 @@ fn print_gc_report(rep: &grovefs::gc::Report, rec: Option<&grovefs::gc::Reclaime
             "objects",
             format!(
                 "0 local blocks — {} place their chunks on data-servers, which gc does not audit (use `grovefs du` for their bytes)",
-                ui::plural(rep.striped_layouts as usize, "striped layout", "striped layouts")
+                ui::plural(rep.striped_layouts, "striped layout", "striped layouts")
             ),
         ));
     } else {
@@ -7828,14 +7832,14 @@ fn print_gc_report(rep: &grovefs::gc::Report, rec: Option<&grovefs::gc::Reclaime
             if r.failed.is_empty() {
                 ui::success(&format!(
                     "reclaimed {}, {} freed; {} within grace kept",
-                    ui::plural(r.deleted as usize, "object", "objects"),
+                    ui::plural(r.deleted, "object", "objects"),
                     fmt_bytes(r.bytes),
                     r.within_grace
                 ));
             } else {
                 ui::warn(&format!(
                     "reclaimed {}, {} freed; {} within grace kept; {} failed",
-                    ui::plural(r.deleted as usize, "object", "objects"),
+                    ui::plural(r.deleted, "object", "objects"),
                     fmt_bytes(r.bytes),
                     r.within_grace,
                     r.failed.len()

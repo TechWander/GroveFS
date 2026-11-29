@@ -689,6 +689,7 @@ pub struct PgLedgerRow {
 /// ledger `place_new_view` balances against, so the console shows the rule's
 /// own inputs rather than a second accounting that could drift. Two residual
 /// buckets are reported apart, because they are different operator facts:
+///
 /// - `unplaced`: trees with NO placement row. These are the hash-routed set
 ///   (they predate the table, or live on a single-instance spec that
 ///   deliberately writes no rows). Computed as `all_views` minus the views that
@@ -698,6 +699,7 @@ pub struct PgLedgerRow {
 ///   [`resolve_view_home`] REFUSES such a view (a routing error that fails the
 ///   mount), so it must never be shown as a benign hash-routed remainder — the
 ///   operator has to fix the registry or re-place the view.
+///
 /// A plain read — no DDL, no advisory lock: an unreadable table is no placement
 /// yet, which is a wrong answer only in the sense that zero rows already is.
 pub fn placement_ledger(
@@ -6465,7 +6467,7 @@ mod registry_tests {
         let path = managed_registry_path(&d);
         std::fs::write(
             &path,
-            &format!(
+            format!(
                 "control = postgres://u@h/db1\n{CONTROL_PENDING_DIRECTIVE}team\nteam = postgres://u@h/db2\n"
             ),
         )
@@ -6556,7 +6558,7 @@ mod registry_tests {
         // BEFORE any connection is dialed, so it fires even offline.
         std::fs::write(
             &path2,
-            &format!(
+            format!(
                 "control = postgres://u:pw@127.0.0.1:1/a\n{CONTROL_PENDING_DIRECTIVE}team\nteam = postgres://u:pw@127.0.0.1:1/b\n"
             ),
         )

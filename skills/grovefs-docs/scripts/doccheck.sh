@@ -91,7 +91,10 @@ if [ -x "$BIN" ]; then
   # 早前在 FOREIGN 里按名字放行,`--test` 一直没有——但 `test` 是通用词,豁免它在语义上等于
   # 放行今后任何叫 `--test` 的臆造参数。所以这里也按行剥离:含 `cargo test` 的行整行不看。
   # 已知代价同配方行:与 cargo 命令同行书写的 grovefs 臆造参数不再被这条规则抓到。
-  sed -i '/cargo test/d' "$dtxt"
+  # 同一个道理适用于**cargo 自己的其它子命令行**:`cargo clippy --release --all-targets -- -D
+  # warnings` 里的 `--all-targets`/`--lib` 是 cargo/clippy 的接口(板子的 `build` 段按 feature 面
+  # 跑这套 lint,文档必须能写出这些面),同一条整行剥离规则。
+  sed -i -e '/cargo test/d' -e '/cargo clippy/d' "$dtxt"
   # 同理适用于**引擎 treedb 的命令行**:`treedb-server --dir`、`treedb-backup --primary/--out`、
   # `treedb-pitr --archive/--to-seq`、`treedb-standby --promote` 等都是别家二进制的接口,不是
   # grovefs 的。这里也按行剥离(含 `treedb-` 的行整段不看):这些行同时出现的 grovefs 参数只有

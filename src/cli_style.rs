@@ -168,17 +168,15 @@ fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                // CSI parameters end at a byte in 0x40..=0x7e.
-                for n in chars.by_ref() {
-                    if ('@'..='~').contains(&n) {
-                        break;
-                    }
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            // CSI parameters end at a byte in 0x40..=0x7e.
+            for n in chars.by_ref() {
+                if ('@'..='~').contains(&n) {
+                    break;
                 }
-                continue;
             }
+            continue;
         }
         out.push(c);
     }
@@ -353,7 +351,7 @@ pub fn heading(text: &str) {
         .max()
         .unwrap_or(8)
         .max(8);
-    let rule: String = std::iter::repeat(glyph("─", "-")).take(len).collect();
+    let rule: String = glyph("─", "-").repeat(len);
     emit_stdout(&muted(&rule));
 }
 
@@ -822,11 +820,7 @@ impl Table {
         // Rule.
         let rule: Vec<String> = visible
             .iter()
-            .map(|i| {
-                std::iter::repeat(glyph("─", "-"))
-                    .take(widths[*i])
-                    .collect()
-            })
+            .map(|i| glyph("─", "-").repeat(widths[*i]))
             .collect();
         out.push_str(&lead);
         out.push_str(&muted(&rule.join(sep)));

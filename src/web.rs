@@ -396,7 +396,7 @@ pub fn serve(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
         "  sessions      : {}h idle window, {}",
         gw.cfg.session_ttl.as_secs() / 3600,
         crate::cli_style::plural(
-            gw.cfg.workers.max(1) as usize,
+            gw.cfg.workers.max(1),
             "worker thread",
             "worker threads"
         )

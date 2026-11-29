@@ -3524,7 +3524,9 @@ bash .build-bin/run_all.sh                <span class="cmt"># 全板 43 段 = 42
                                           <span class="cmt">#   pg pg_parallel evict control client</span>
                                           <span class="cmt">#   treedb treedbmatrix</span>
                                           <span class="cmt">#   bench(只打吞吐,不门控)</span>
-SKIP_BENCH=1 bash .build-bin/run_all.sh   <span class="cmt"># 同上,去掉 bench</span></code></pre>
+SKIP_BENCH=1 bash .build-bin/run_all.sh   <span class="cmt"># 同上,去掉 bench</span>
+SKIP_LINT=1  bash .build-bin/run_all.sh   <span class="cmt"># 同上,去掉 clippy 面矩阵(其余编译腿照旧门控)</span></code></pre>
+    <p class="lead"><code>build</code> 段门控的不只是编译:<code>cargo clippy … -- -D warnings</code> 按 <b>feature 面全跑一遍</b> —— 默认面(<code>native,web</code>)走 <code>--all-targets</code>(lib + 二进制 + 全部集成测试),<code>native</code>、<code>native,web</code>、<code>remote-only</code>、<code>remote-only,fuse-bridge</code> 四面走 <code>--lib</code>(那几面的集成测试是原生专用、根本链不动,属已知接缝而不是 lint 结论),<code>treedb</code> 面在 <code>FEATURES_TREEDB=1</code> 时同样走 <code>--all-targets</code>。<b>只跑一个面不够</b>:一个 feature 面究竟编译哪些代码是随面变化的,只在二进制面或只在客户端面炸的 lint 从另一个面看完全隐形;没编 <code>treedb</code> 的板子也不会为一个从未构建的依赖报红。</p>
     <h4>两引擎完备性矩阵：同一串治理序列，两个后端各跑一遍</h4>
     <p class="lead"><code>bash .bneck/engine_matrix.sh</code> 把<b>同一串治理命令</b>分别在 SQLite / PostgreSQL 上执行，<b>20 项能力</b>并排成一张表：<b>OK</b>=这一档能用，<b>REFUSED</b>=这一档设计上不支持（引拒绝原文），<b>ERROR</b>=缺口。<code>gc</code> 占两行——<code>--data-dir</code> 的就地形态与 <code>--data-servers</code> 的远程形态——因为前者天然只能落在 SQLite，后者两档都走同一张表；<code>du</code> 也占两行：能测量，与“名字根本不存在时怎么回答”。这是<b>无 FUSE</b> 的纯治理序列，所以 <code>graft</code> 的源是一份手写 seed dump（<code>data_ref</code> 为空，只量树搬运），字节与账本那条路归 <code>forksrv</code>/<code>xfer</code>。跑完再核对两个存储是否真的空了——<code>rmbase</code> 是表里的一行而不是收尾细节，删不掉的引擎、跑完漏 schema 的套件都算缺口，要在这张表里现形。最近一次：20 行全部 OK/REFUSED，<b>无 ERROR</b>，<code>TEARDOWN CLEAN</code>（sqlite 树文件 0、pg schema 与账本回到<b>基线</b>——库是共用的，所以量的是“没多出来”）。</p>
     <div class="note"><b>这张表回答“能不能跑”，不回答“怎么写”</b>：同一件事在两档的命令形态、以及“只有一档能做”的 2 处，见 <a href="#ref">§22.1 大表</a>；为什么选某一档见 <a href="#prod">§4.1</a>。</div>

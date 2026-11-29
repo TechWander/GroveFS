@@ -2403,7 +2403,7 @@ fn serve_runtime(listener: TcpListener, rt: Arc<MetaRuntime>) {
             if gone > 0 {
                 println!(
                     "meta-server: evicted {} (>{}s idle, no sessions)",
-                    crate::cli_style::plural(gone as usize, "idle engine", "idle engines"),
+                    crate::cli_style::plural(gone, "idle engine", "idle engines"),
                     sw.engine_idle_ms / 1000
                 );
             }
@@ -2415,7 +2415,7 @@ fn serve_runtime(listener: TcpListener, rt: Arc<MetaRuntime>) {
                 // necessarily fired.
                 println!(
                     "meta-server: reaped {} back to their warm floor (process window {}s, per-view overrides honored)",
-                    crate::cli_style::plural(shed as usize, "idle PG pool connection", "idle PG pool connections"),
+                    crate::cli_style::plural(shed, "idle PG pool connection", "idle PG pool connections"),
                     crate::pg_store::pool_idle_ms() / 1000
                 );
             }
@@ -3125,7 +3125,7 @@ fn free_unbooked(rep_refs: &[String], droot: &Path) -> String {
     }
     format!(
         "{} freed from {}, {missing} not found under that data root (they live on another store?), {failed} could not be freed (striped keys move through a data-server)",
-        crate::cli_style::plural(freed as usize, "object", "objects"),
+        crate::cli_style::plural(freed, "object", "objects"),
         droot.join("blocks").display()
     )
 }
@@ -5041,7 +5041,7 @@ fn web_dispatch(
                 "note": if keys > 0 {
                     format!(
                         "{} still minted by this account are NOT revoked — revoke them explicitly if they should stop working",
-                        crate::cli_style::plural(keys as usize, "api key", "api keys")
+                        crate::cli_style::plural(keys, "api key", "api keys")
                     )
                 } else {
                     "its grants are gone; it minted no live api keys".to_string()
@@ -5708,7 +5708,7 @@ fn view_rm_base(
                 "removed base view '{view}' from {}: {} gone, {} no longer held by any view{}; {bytes}",
                 crate::pg_store::redact_uri(uri),
                 crate::cli_style::plural(rep.entries as usize, "node", "nodes"),
-                crate::cli_style::plural(rep.unbooked as usize, "object", "objects"),
+                crate::cli_style::plural(rep.unbooked, "object", "objects"),
                 if rep.still_held > 0 {
                     format!(", {} still held by other views", rep.still_held)
                 } else {
@@ -5765,11 +5765,11 @@ fn refs_rebuild(rt: &Arc<MetaRuntime>) -> Result<serde_json::Value, String> {
             Ok(json!(format!(
                 "refs ledger rebuilt in {}: {}, {}, {}; {} corrected, {} deleted",
                 crate::pg_store::redact_uri(uri),
-                crate::cli_style::plural(rep.trees as usize, "tree", "trees"),
-                crate::cli_style::plural(rep.refs as usize, "content key", "content keys"),
+                crate::cli_style::plural(rep.trees, "tree", "trees"),
+                crate::cli_style::plural(rep.refs, "content key", "content keys"),
                 crate::cli_style::plural(rep.holders as usize, "holder unit", "holder units"),
-                crate::cli_style::plural(rep.rows_fixed as usize, "row", "rows"),
-                crate::cli_style::plural(rep.rows_deleted as usize, "row", "rows")
+                crate::cli_style::plural(rep.rows_fixed, "row", "rows"),
+                crate::cli_style::plural(rep.rows_deleted, "row", "rows")
             )))
         }
         StoreKind::Sqlite => {
