@@ -4,7 +4,7 @@
 #   GROVEFS_BIN=/path/to/grovefs  指定用来跑 --help 的二进制(默认 target/release/grovefs)
 # 退出码: 0=干净; 1=有需处理的命中或结构错误。
 # 检查项: 1 变更叙述 / 2 参数集合对账 / 2b 示例参数按子命令对账 / 3 HTML 结构 /
-#   4 新增用字 / 5 mount 坐标 / 6 套件断言数(+ 它的注入自测)。
+#   4 新增用字 / 5 mount 坐标 / 6 套件断言数(+ 判红自测 + 回写自测)。
 set -uo pipefail
 
 # 用 readlink -f 解链:.qoder/skills/ 下是符号链,不解会算错仓库根
@@ -207,6 +207,14 @@ if python3 "$(dirname "$(readlink -f "$0")")/suitenumbers.py" "$ROOT" --selftest
   tail -1 /tmp/doccheck-selftest.out | sed 's/^/  /'
 else
   rc=1; tail -3 /tmp/doccheck-selftest.out | sed 's/^/  [需处理]/'
+fi
+# 生成这一半同样要自证:`--renail` 把注入的假数字钉回真值后必须 0 drift,逐行只允许数字
+# 在动(文档另有一条禁止变更叙事的规矩),而读不到板子日志时它必须拒绝写任何文件。
+# 这一项只跑临时副本,不碰仓库里的文档。
+if python3 "$(dirname "$(readlink -f "$0")")/suitenumbers.py" "$ROOT" --renail-selftest > /tmp/doccheck-renail.out 2>&1; then
+  tail -1 /tmp/doccheck-renail.out | sed 's/^/  /'
+else
+  rc=1; tail -4 /tmp/doccheck-renail.out | sed 's/^/  [需处理]/'
 fi
 
 say "结论"
