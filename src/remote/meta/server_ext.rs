@@ -5959,12 +5959,12 @@ fn gc_audit(
     // deployment's bytes, and deleting there would kill another store.
     if aud.objects > 0 && !pic.refs.keys.is_empty() && aud.matched == 0 && !force {
         return Err(format!(
-            "gc: no object of the data servers {} appears in any view tree on this server ({} \
-             objects, {} referenced keys) — wrong --data-servers? Nothing was deleted; pass \
+            "gc: no object of the data servers {} appears in any view tree on this server ({}, \
+             {}) — wrong --data-servers? Nothing was deleted; pass \
              --force only if this is expected",
             servers.join(","),
-            aud.objects,
-            pic.refs.keys.len()
+            crate::cli_style::plural(aud.objects, "object", "objects"),
+            crate::cli_style::plural(pic.refs.keys.len(), "referenced key", "referenced keys")
         ));
     }
     let reclaimed = if apply {

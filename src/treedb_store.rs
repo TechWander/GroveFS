@@ -699,6 +699,12 @@ pub fn storage_census(base: &std::path::Path, addrs: &[String]) -> (Vec<LedgerRo
 pub fn find_tree_home(addrs: &[String], view: &str) -> Result<Option<String>, String> {
     let mut hits: Vec<&String> = Vec::new();
     let mut down: Vec<&String> = Vec::new();
+    // 拒因要随行：把一台实例判成「不可达」的那条错误，正是运维要看的下一句——
+    // 引擎开了鉴权而 grovefs 没带 key、key 文件读不出来、握手被引擎拒，是三种
+    // 完全不同的故障，只有地址列表分不开它们。原来这里 `let _ = e` 把错误整条
+    // 丢掉，剩下的文案只能让用户去猜。同一份错误在多台实例上重复时只留一份，
+    // 内嵌换行折成一行（单行消息不许带换行，见 cli_style 的换行守卫）。
+    let mut why: Vec<String> = Vec::new();
     for a in addrs {
         match TreedbStore::list_views(a) {
             Ok(vs) => {
@@ -707,8 +713,11 @@ pub fn find_tree_home(addrs: &[String], view: &str) -> Result<Option<String>, St
                 }
             }
             Err(e) => {
-                let _ = e;
                 down.push(a);
+                let line = e.to_string().replace('\n', " | ");
+                if !why.contains(&line) {
+                    why.push(line);
+                }
             }
         }
     }
@@ -719,10 +728,11 @@ pub fn find_tree_home(addrs: &[String], view: &str) -> Result<Option<String>, St
         1 => Ok(Some(hits[0].clone())),
         0 if down.is_empty() => Ok(None),
         _ => Err(format!(
-            "view '{view}' is not on any reachable treedb instance, but {} could not be read ({} of {}) — refusing to treat an unreadable engine as a missing tree",
+            "view '{view}' is not on any reachable treedb instance, but {} could not be read ({} of {}) — refusing to treat an unreadable engine as a missing tree: {}",
             down.len(),
             down.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "),
             addrs.len(),
+            why.join("; "),
         )),
     }
 }

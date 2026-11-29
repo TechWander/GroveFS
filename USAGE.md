@@ -294,7 +294,7 @@ error: view 'nosuch' does not exist on this meta-server (sqlite): no tree and no
 
 **选型一句话**:要存/改内容 → 基视图;只想只读地改形状 → 派生;只想换公开名 → 别名;想独立整理目录但不上传 → fork。
 
-> 「新增文件」那行是 **v3 家族布局**的 `nested` 默认落点:派生 `lens_D`、别名 `bias_A` 的定义写进**基视图自己的目录**(`meta/B/`、`meta/R/`)里,名字自带 `lens_`/`bias_` 前缀,文件名即知用途与归属;fork `F` 的定义则和自己的树同在 `meta/B/F/`。想让基目录更清爽就切 `grouped`(落 `meta/B/forks/F/F.db`、`meta/B/views/lens_D.layout`);要回到 v2 的顶层平铺就切 `flat`(`meta/F/F.db` + `meta/views/*.layout`)。三种模式用 `grovefs layout set-family flat|nested|grouped` 或 `meta-server --family-layout` 选定,记在 `meta/.family`(缺省 `nested`)——**只管新建往哪落,读取一律扫描**,所以旧布局存量照读、混放共存(§4、§12.4)。前缀是治理规则,**仅对新建生效**:无前缀的 `view define`/`view alias` 会被拒绝并提示写法,存量旧名照读照用。
+> 「新增文件」那行是 **v3 家族布局**的 `nested` 默认落点:派生 `lens_D`、别名 `bias_A` 的定义写进**基视图自己的目录**(`meta/B/`、`meta/R/`)里,名字自带 `lens_`/`bias_` 前缀,文件名即知用途与归属;fork `F` 的定义则和自己的树同在 `meta/B/F/`。想让基目录更清爽就切 `grouped`(落 `meta/B/forks/F/F.db`、`meta/B/views/lens_D.layout`);要回到 v2 的顶层平铺就切 `flat`(`meta/F/F.db` + `meta/views/*.layout`)。三种模式用 `grovefs layout set-family flat|nested|grouped` 或 `meta-server --family-layout` 选定,记在 `meta/.family`(缺省 `nested`)——**只管新建往哪落,读取一律扫描**,所以旧布局存量照读、混放共存(§4、§12.4)。前缀是治理规则,**仅对新建生效**:无前缀的 `view define`/`view alias` 会被拒绝并提示写法,存量旧名照读照用。为什么种类必须写进名字而不是只写进路径、三个写入口(CLI / MCP / 控制台 `def.put`)为什么共用同一句拒绝文案、以及被否的方案,见 `docs/adr/0007-def-name-prefix.md`。
 
 > **哪些形态有“实体”,三档后端各存哪里**:基视图与 fork 各有一棵自己的物理树(引擎里的 `node` 表);派生(lens)与别名**没有实体**——一份 lens 只是「基视图 + 规则文本」,一个别名只是「名字 → 真实视图」,它们占的全部存储就是控制面里的一条定义。定义与控制面落在哪,随服务端的后端档位走,三种形状互不相同:
 
