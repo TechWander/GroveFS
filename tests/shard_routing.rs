@@ -2653,8 +2653,14 @@ fn a_moved_meta_dir_keeps_serving_the_rows_it_wrote() {
 // move; that is also why the racing-move act above runs two calls at a time
 // rather than a burst. Instances are stopped by `Node::down`/`Drop`, so the leak
 // that produced those numbers is closed.
-// TODO(severity=Medium): a network-partition case (peer reachable at the TCP
-// layer but refusing, or half-open) belongs to the HA suite, not to sharding.
-// The stop seam covers the DEAD case now (`Node::down`); partition is the
-// reachable-but-uncooperative case, and it needs the HA threads to check the
-// stop flag too (see the boundary note on `ServerStop`).
+// Closed 2026-11-28: the network-partition case (a peer that IS reachable at the
+// TCP layer and answers nothing) lives in the HA suite, not here — see
+// `.build-bin/test_ha.sh` segment 13, whose black-hole socket (`accept`, drain,
+// never answer, never close) is the only fixture that can tell this failure from
+// the DEAD case the stop seam covers (`Node::down`). The two are different code:
+// a killed peer fails inside `connect_bounded` without sending a frame, a
+// partitioned one has already sent it and can only be released by a read timeout,
+// so a kill-style seam could never have exercised that path. Segment 13 pins both
+// halves plus what the sharding path cannot see from here: writes return in
+// bounded time against a silent peer, a standby promotes past one, and with a
+// witness the demote of the partitioned primary rides on arbiter evidence alone.

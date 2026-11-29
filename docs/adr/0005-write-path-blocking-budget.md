@@ -53,6 +53,8 @@ epoll 之后，一条 worker = 一个同时在飞的后端调用，而 worker �
 
 四条都只增不减，与既有的 `ha fencing demotions` / `ha quorum refusals` 并列；日志侧沿用既有那句 `meta sync-repl: ... degraded to async for this op`，新增的"槽忙"分支也走同一措辞，运维的 grep 不用改。
 
+> **2026-11-28 追加（M5）**：`ha peer heartbeat failures` —— async 复制的 tick 联系不上备机的次数，两种形状合并计数（连不上 / 连上却毫不回话）。它就是「分区 ≠ 宕机」那条故障的名字：日志侧首刻打 `meta HA: peer … is not answering heartbeats (<原因>)`，同一原因每 `PEER_QUIET_REPEAT`=20s 复述一次，恢复时打一条 answering…again 行——此前这一支是 `Err(_) => continue`，静默。原因串本身把两套代码分开（`connect failed: …` 走`connect_bounded`，`the connection stayed open and said nothing for 2s` 走 read 超时），段 13(b)/(d) 双向钉住不互认，节流由 `peer_quiet_tests` 三条单测脱离墙钟钉住。
+
 ## 5. 负空间（这份决策没有解决的）
 
 - **解析线程不可中断**：我们等的是 `DNS_RESOLVE_BUDGET`，不是 `getaddrinfo` 真正的结束。一个永久卡死的 resolver 会长期占住那 2 个席位，让域名 peer 一直走降级分支——这是有意的取舍（宁可降级，也不放无界阻塞上 worker），但**地址写成 IP 字面量才是根治**：那条路径根本不碰解析器。
@@ -70,6 +72,7 @@ epoll 之后，一条 worker = 一个同时在飞的后端调用，而 worker �
 - **单飞**（`fenced_for_write_proves_at_the_arbiter_once_per_burst`）：手写仲裁者对每个 `OP_FENCE` 睡 400 ms，8 线程 Barrier 同放。改后仲裁者侧**接受连接数 = 1**、burst 墙钟 **401.06 ms**；把同样的 burst 换成"每写一轮扇出"，接受连接数 = **8**、墙钟 429.70 ms——墙钟接近是因为 8 轮本来就并行，省下的不是延迟而是 **8 条 worker 与 8n 条探测线程**（n 为仲裁器数）。
 - **推送槽降级**（`sync_push_degrades_instead_of_queueing_behind_a_slow_standby`）：主线程占住 `standby_push`，子线程调 `push_snapshot_now` 在 **210.98 ms** 返回（预算 `SYNC_PUSH_SLOT_WAIT=200ms`），并打出 `push slot busy >200ms ... degraded to async`；改前它会等到持有者释放（无上限）。role 仍是 Primary——降级不是自降级。
 - **connect 预算**（一次性探针）：`192.0.2.1:9`（TEST-NET-1，SYN 被静默丢弃，正是"端口被过滤的备机"形状）。`connect_bounded(_, 1s)` **1.0001 s** 返回 `TimedOut`；裸 `TcpStream::connect` 观测 8 s 仍停在 SYN-SENT，按本机 `tcp_syn_retries=6` 的退避序列约 **127 s** 才会失败。这 127s 过去是发生在**持有全局推送锁**的时候。
+- **分区而非宕机**（`.build-bin/test_ha.sh` 段 13，黑洞 socket：accept、读干、不回话、不关）：被 kill 的备机在 `connect_bounded` 里就失败（一帧都发不出），分区后的备机握手成功、帧已写出，只能由 read 超时放线程。实测一笔写 **4.11s** 返回（=两个写意图 op × `SYNC_REPL_ACK_TIMEOUT`=2s），备机提升 **2.80s** 完成（`PROMOTE_TIMEOUT`=3s 的界内）——两者都有界，不会退化成上面那条 127s。同一场地还量到 CAP 的那一半：无 witness 时旧主不知道自己被废、照写（不封顶），配 witness 后旧主全程没收到对端一个字，仅凭仲裁证据降级、写回 `E_ROFS` 而读仍服务。
 - **名字解析**（一次性注入探针，取完即删）：把 resolver 注入 5s 停顿。单次 `resolve_bounded` 在 **500.16 ms** 回 `TimedOut`（预算 500 ms，注入 5 s）；IP 字面量 **14.6 µs** 且 `DNS_INFLIGHT` 恒 0；8 线程 Barrier 同放一轮，墙钟 **500.44 ms**，其中 7 笔在 11–120 µs 内被回绝、1 笔等满预算，整轮只起了 **2** 条解析线程，`DNS_INFLIGHT` 全程不越 2。同一时刻若让解析无界，这 8 笔会各自停在 `getaddrinfo` 里、各占一条 meta worker。
 
 单测计数：`ha_tests::` 15 passed / 0 failed（含新增 4 条），`remote::server::` 侧 Fence 9 条全绿（含新增 1 条）；`cargo test --release --features treedb` 全量 **415 passed / 0 failed / 4 ignored**（改动前为 410/0/4，+5 即这轮新增）。

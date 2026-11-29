@@ -8175,6 +8175,209 @@ fn witness_quorum(
     classify(&replies, epoch)
 }
 
+/// A streak of heartbeat attempts that got no answer from a configured peer.
+///
+/// It exists because the alternative was silence: until this state was tracked,
+/// a primary whose peer went away printed NOTHING on the async path. The tick
+/// failed, `continue`d, and the only observable difference between "the standby
+/// is catching up" and "the standby has not seen a snapshot in an hour" was the
+/// mtime of a file on another host. A `--sync-repl` deployment does warn (per
+/// op, because an op is waiting); an async one ships in the background, and
+/// background is exactly where an operator cannot see a stall.
+///
+/// The shape of the message is the point: `why` names WHICH half of the
+/// transport failed, so a killed peer (`Connection refused`) and a partitioned
+/// one (the socket accepted the frame and said nothing) do not read the same.
+/// Those two are different events with different remedies, and a log line that
+/// blurs them sends the operator to the wrong one.
+struct QuietPeer {
+    /// When THIS streak started, i.e. the age of the replication stall.
+    since: Instant,
+    /// Attempts made since, so the reminder says how much was tried.
+    attempts: u32,
+    /// When the last line was printed. The tick runs every [`REPL_INTERVAL`], so
+    /// warning per attempt would be ~2 lines a second about a peer that is simply
+    /// down — a real outage that reads as a log flood gets its own grep trained
+    /// away from it.
+    last_said: Instant,
+}
+
+/// How often a sustained stall repeats in the log after its first line.
+const PEER_QUIET_REPEAT: Duration = Duration::from_secs(20);
+
+/// The reason text for a peer that holds the connection open and says nothing.
+///
+/// It is a function and not a literal at the call site because the whole value of
+/// the warning is that this sentence and the connect-failure sentence are never
+/// interchangeable, and that claim has to be pinned somewhere cheaper than a
+/// 20-second e2e wait.
+fn quiet_why_silent() -> String {
+    format!("the connection stayed open and said nothing for {CONTROL_TIMEOUT:?}")
+}
+
+/// Decide what (if anything) to say about one more failed heartbeat, and what the
+/// streak looks like afterwards.
+///
+/// Pure on `now` so the throttle — the part that keeps an outage from becoming a
+/// log flood — can be tested without waiting out 20 seconds or reading a wall
+/// clock. The FIRST failure is always said: an operator wants the moment the
+/// replica stopped advancing, not the average over the next window.
+fn quiet_step(
+    quiet: Option<QuietPeer>,
+    peer: &str,
+    why: &str,
+    now: Instant,
+) -> (QuietPeer, Option<String>) {
+    match quiet {
+        None => (
+            QuietPeer {
+                since: now,
+                attempts: 1,
+                last_said: now,
+            },
+            Some(format!(
+                "meta HA: peer {peer} is not answering heartbeats ({why}); replication is idle from here on — a failover of THIS node would lose everything newer than the last snapshot it shipped (re-said every {PEER_QUIET_REPEAT:?} while it stays quiet)"
+            )),
+        ),
+        Some(q) if now.duration_since(q.last_said) >= PEER_QUIET_REPEAT => (
+            QuietPeer {
+                attempts: q.attempts + 1,
+                last_said: now,
+                ..q
+            },
+            Some(format!(
+                "meta HA: peer {peer} still not answering heartbeats ({why}): replication idle for {:?}, {} attempts",
+                now.duration_since(q.since),
+                q.attempts + 1
+            )),
+        ),
+        // Within the repeat window: count the attempt, keep the prose down.
+        Some(q) => (
+            QuietPeer {
+                attempts: q.attempts + 1,
+                ..q
+            },
+            None,
+        ),
+    }
+}
+
+/// Record one failed heartbeat, printing whatever [`quiet_step`] decided on.
+fn peer_quiet(quiet: Option<QuietPeer>, peer: &str, why: String) -> QuietPeer {
+    stats::count(stats::Counter::HaPeerQuiet, 1);
+    let (q, msg) = quiet_step(quiet, peer, &why, Instant::now());
+    if let Some(m) = msg {
+        eprintln!("{m}");
+    }
+    q
+}
+
+/// The peer answered: close the streak, and say so — a stall that ends without a
+/// line in the log leaves the operator guessing WHEN replication resumed.
+fn peer_back(quiet: Option<QuietPeer>, peer: &str) {
+    let Some(q) = quiet else { return };
+    eprintln!(
+        "meta HA: peer {peer} is answering heartbeats again after {:?} ({} idle attempts); replication resumed",
+        q.since.elapsed(),
+        q.attempts
+    );
+}
+
+/// The warning's own contract: said once at the moment it happens, repeated on a
+/// window, and never mixed up between the two ways a peer stops answering.
+///
+/// `.build-bin/test_ha.sh` section 13 proves the e2e half (a real black-holed
+/// socket versus a refused one). What it cannot prove cheaply is the THROTTLE —
+/// watching a stall for 20 s to see whether the second line ever arrives would
+/// make the suite depend on a wall clock for a state machine. So the state
+/// machine is tested here, on instants the test supplies.
+#[cfg(test)]
+mod peer_quiet_tests {
+    use super::*;
+
+    const PEER: &str = "127.0.0.1:15999";
+
+    /// The first failed heartbeat is said immediately, and says what it costs.
+    #[test]
+    fn a_stall_is_announced_the_moment_it_starts() {
+        let t = Instant::now();
+        let (q, said) = quiet_step(None, PEER, &quiet_why_silent(), t);
+        assert_eq!(q.attempts, 1);
+        let line = said.expect("the first failure must be said, not merely counted");
+        // An operator reading this has to learn three things from one line: which
+        // peer, that REPLICATION (not just a ping) is idle, and that the cost is
+        // a growing RPO — which is why it is not phrased as a retry notice.
+        assert!(line.contains(PEER), "{line}");
+        assert!(line.contains("replication is idle"), "{line}");
+        assert!(line.contains("a failover of THIS node"), "{line}");
+    }
+
+    /// Attempts keep counting inside the repeat window; prose does not.
+    #[test]
+    fn a_stall_is_re_said_on_the_window_and_not_before_it() {
+        let t = Instant::now();
+        let (mut q, first) = quiet_step(None, PEER, "connect failed: Connection refused", t);
+        assert!(first.is_some());
+        // Ten ticks at `REPL_INTERVAL` cadence: counted, silent. A tick is 500 ms
+        // and a refused connect returns immediately, so a dead peer used to be a
+        // 2-lines-per-second log flood waiting for anyone to add a warning — the
+        // window is what makes the warning affordable.
+        for _ in 0..9 {
+            let at = t + Duration::from_millis(500);
+            let (n, said) = quiet_step(Some(q), PEER, "connect failed: Connection refused", at);
+            q = n;
+            assert!(
+                said.is_none(),
+                "a stall must not be repeated inside {PEER_QUIET_REPEAT:?}: {said:?}"
+            );
+        }
+        assert_eq!(
+            q.attempts, 10,
+            "every attempt counts even when only the first speaks"
+        );
+        // The attempt that crosses the window speaks, and says how long the
+        // replica has been aging — the number an operator needs to judge data loss.
+        let since = q.since;
+        let (q2, said) =
+            quiet_step(Some(q), PEER, "connect failed: Connection refused", t + PEER_QUIET_REPEAT);
+        let line = said.expect("a 20 s-old stall must be repeated once");
+        assert!(line.contains("still not answering"), "{line}");
+        assert!(line.contains("11 attempts"), "{line}");
+        assert_eq!(q2.attempts, 11);
+        assert_eq!(
+            q2.since, since,
+            "the reminder measures the STREAK, not the last line"
+        );
+    }
+
+    /// A killed peer and a partitioned one must not read the same.
+    ///
+    /// They are different incidents with different remedies — restart a host, or
+    /// chase the device that completes handshakes and drops data — and one shared
+    /// sentence would send the operator to whichever guess the log happened to
+    /// make for them.
+    #[test]
+    fn the_two_transport_halves_never_share_a_sentence() {
+        let t = Instant::now();
+        let silent = quiet_why_silent();
+        let partition = quiet_step(None, PEER, &silent, t).1.expect("said");
+        let killed = quiet_step(None, PEER, "connect failed: Connection refused (os error 111)", t)
+            .1
+            .expect("said");
+        assert_ne!(partition, killed);
+        assert!(partition.contains("said nothing"), "{partition}");
+        assert!(!partition.contains("connect failed"), "{partition}");
+        assert!(killed.contains("connect failed"), "{killed}");
+        assert!(!killed.contains("said nothing"), "{killed}");
+        // The silence names the bound that released it, so the reader can tie the
+        // line to `CONTROL_TIMEOUT` instead of to a retry counter.
+        assert!(
+            silent.contains(&format!("{CONTROL_TIMEOUT:?}")),
+            "{silent}"
+        );
+    }
+}
+
 /// Primary-side replication sender. Every [`REPL_INTERVAL`] it heartbeats its
 /// epoch to the peer and ships a consistent snapshot of every view db.
 ///
@@ -8201,6 +8404,11 @@ fn start_replicator(rt: Arc<MetaRuntime>) {
         // fail-safe grace so a sustained arbiter outage (not a blip) costs
         // availability instead of risking a double-write.
         let mut witness_fail: Option<Instant> = None;
+        // Streak of heartbeat attempts that got no answer. Tracked so a stalled
+        // replication is a LOGGED event instead of an absence: the async path used
+        // to `continue` in silence, which made a partition indistinguishable from
+        // an idle-but-healthy standby (see [`QuietPeer`]).
+        let mut quiet: Option<QuietPeer> = None;
         loop {
             thread::sleep(REPL_INTERVAL);
             if ha.role() != Role::Primary {
@@ -8264,19 +8472,46 @@ fn start_replicator(rt: Arc<MetaRuntime>) {
             }
             let mut conn = match connect_bounded(&peer, CONTROL_TIMEOUT) {
                 Ok(c) => c,
-                Err(_) => continue, // peer down: nothing to ship this cycle
+                Err(e) => {
+                    // A refused/timed-out dial: the peer is GONE, which is the one
+                    // event the OS reports unambiguously.
+                    quiet = Some(peer_quiet(
+                        quiet.take(),
+                        &peer,
+                        format!("connect failed: {e}"),
+                    ));
+                    continue; // peer down: nothing to ship this cycle
+                }
             };
             let _ = conn.set_read_timeout(Some(CONTROL_TIMEOUT));
             let _ = conn.set_write_timeout(Some(CONTROL_TIMEOUT));
             let mut hb = Vec::new();
             put_i64(&mut hb, ha.epoch.load(Ordering::SeqCst));
             if proto::send_request(&mut conn, M_PING, &hb).is_err() {
+                quiet = Some(peer_quiet(
+                    quiet.take(),
+                    &peer,
+                    "the heartbeat could not be written".to_string(),
+                ));
                 continue;
             }
             let (st, peer_epoch, _) = match proto::recv_response(&mut conn) {
                 Ok(v) => v,
-                Err(_) => continue,
+                Err(_) => {
+                    // PARTITION: the socket is open, the frame landed, and the peer
+                    // said nothing inside CONTROL_TIMEOUT. Naming it as silence and
+                    // not as `e` (whose OS text for a read timeout is EAGAIN) is the
+                    // whole difference between this line and the connect failure.
+                    quiet = Some(peer_quiet(
+                        quiet.take(),
+                        &peer,
+                        quiet_why_silent(),
+                    ));
+                    continue;
+                }
             };
+            // Any reply — including `E_EPOCH` — proves the peer is speaking.
+            peer_back(quiet.take(), &peer);
             if st == E_EPOCH {
                 // Peer is authoritative at a higher epoch: stand down to standby.
                 ha.set_role(Role::Standby);

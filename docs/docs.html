@@ -3599,6 +3599,7 @@ grovefs apikey --meta-dir /data/cluster list                  <span class="cmt">
       <tr><th>日志关键字(源码 eprintln 为准)</th><th>含义</th><th>处置</th></tr>
       <tr><td><code>meta sync-repl: ... degraded to async for this op</code></td><td>备不可达/ACK 超时,该笔写 RPO 回落 ~500ms(诚实降级,不谎报 0)</td><td>查备机/网络;持续出现则修备或接受 async RPO</td></tr>
       <tr><td><code>meta HA: promoted to primary at epoch N</code></td><td>standby 提升成功</td><td>确认旧主已停/将降级,事后排查主失联原因</td></tr>
+      <tr><td><code>meta HA: peer HOST is not answering heartbeats (原因); replication is idle from here on …</code></td><td>async 复制的 tick 联系不上备机:<code>connect failed: …</code> 是连不上(被 kill/端口没监听),<code>the connection stayed open and said nothing for 2s</code> 是连上了却毫不回话(分区/半开);复制自此停摆,本机若被提升会丢掉最后一次快照之后的全部数据</td><td>查备机存活与网络;同一原因每 20s 复述一次,对端回话即止(计数见 <code>ha peer heartbeat failures</code>)</td></tr>
       <tr><td><code>meta HA: demoted to standby (peer epoch N / a quorum ... holds ...)</code></td><td>对端/仲裁持更高 epoch,自降级</td><td>正常收敛;双侧频发则查网络抖动</td></tr>
       <tr><td><code>meta HA: cannot form lease quorum ... fail-safe self-demote</code></td><td>witness 多数派不可达超宽限(3s),<b>写冻结</b>(fail-safe)</td><td>预期保护非故障:恢复仲裁可达即自动解冻</td></tr>
       <tr><td><code>meta HA: promotion refused/deferred</code></td><td>提升被否(对端持更高 token 或前任租约尚活)</td><td>正常:绝不双主;两半都拒升则查 witness 多数派</td></tr>
@@ -3840,7 +3841,7 @@ $Y mount --view alice --manager 10.0.0.5:50055 --roster-key-file /etc/grovefs/ro
     <ul>
       <li>两节点必须用<b>各自独立的 <code>--meta-dir</code></b>(各存一份视图副本,节点间靠快照复制)。</li>
       <li>primary 每 ~500ms 推快照 + 心跳 epoch;standby 心跳超时后提升并 epoch+1,旧主恢复发现更高 epoch 自动降级。</li>
-      <li><code>--sync-repl</code>(opt-in,默认关闭):写 op 返回客户端前同步推快照并等备 fsync + 原子 rename 的 ACK,把 <b>RPO 从 ~500ms 降到 0</b>;代价为多一个控制通道 RTT + 一次 <code>VACUUM INTO</code> fsync。备不可达/超时时<b>诚实降级为 async 并打 warn</b>(不谎报 0)。降级有三道预算:推送槽(全局唯一,横跨整个快照往返)最多等 <code>SYNC_PUSH_SLOT_WAIT</code>=200ms,连不上备机最多等 <code>SYNC_PUSH_CONNECT</code>=1s(备机端口被<b>过滤</b>时裸 connect 会走内核 SYN 重传序列,分钟级),备机写成域名时名字解析最多等 <code>DNS_RESOLVE_BUDGET</code>=500ms(全进程同时最多 <code>DNS_MAX_INFLIGHT</code>=2 次解析在飞,坐满即刻按不可达回绝,不会为每笔写各起一条不可中断的解析线程;IP 字面量不进解析器、不占这两席),三条超预算都是该 op 降级 async + warn + 计一次 <code>ha sync-repl pushes degraded</code>(解析的两条分支另计一次 <code>ha peer name lookups stalled</code>)。由 <code>test_ha.sh</code> 段 7(RPO=0)/段 8(分区降级)证明。</li>
+      <li><code>--sync-repl</code>(opt-in,默认关闭):写 op 返回客户端前同步推快照并等备 fsync + 原子 rename 的 ACK,把 <b>RPO 从 ~500ms 降到 0</b>;代价为多一个控制通道 RTT + 一次 <code>VACUUM INTO</code> fsync。备不可达/超时时<b>诚实降级为 async 并打 warn</b>(不谎报 0)。降级有三道预算:推送槽(全局唯一,横跨整个快照往返)最多等 <code>SYNC_PUSH_SLOT_WAIT</code>=200ms,连不上备机最多等 <code>SYNC_PUSH_CONNECT</code>=1s(备机端口被<b>过滤</b>时裸 connect 会走内核 SYN 重传序列,分钟级),备机写成域名时名字解析最多等 <code>DNS_RESOLVE_BUDGET</code>=500ms(全进程同时最多 <code>DNS_MAX_INFLIGHT</code>=2 次解析在飞,坐满即刻按不可达回绝,不会为每笔写各起一条不可中断的解析线程;IP 字面量不进解析器、不占这两席),三条超预算都是该 op 降级 async + warn + 计一次 <code>ha sync-repl pushes degraded</code>(解析的两条分支另计一次 <code>ha peer name lookups stalled</code>)。由 <code>test_ha.sh</code> 段 7(RPO=0)/段 8(分区降级)/段 13(a)(对端连上却毫不回话时,该笔写仍有界返回)证明。</li>
       <li><code>--witness &lt;addr[,addr...]&gt;</code>(opt-in,默认关闭):用主备都能访问的一个或多个共享 <code>data-server</code> 作<b>独立仲裁者集合</b>(逗号分隔,推荐奇数 N;N=1 即单仲裁者、只要求 1 个仲裁者)。权威需<b>严格多数派</b> <code>quorum_size(N)=N/2+1</code> 个仲裁者同时授予——每个仲裁者都是下述相同的 <code>Fence</code> 租约节点,meta 侧对全列表并发 fan-out 并按多数派判决(<code>witness_quorum</code>)。</li>
     </ul>
     <details>
@@ -3853,12 +3854,13 @@ $Y mount --view alice --manager 10.0.0.5:50055 --roster-key-file /etc/grovefs/ro
     <h4>配了 witness 之后：冻结写，而不是盲写</h4>
     <ul>
       <li><b>FAIL-SAFE</b>:配置了 witness 却<b>组不到租约多数派</b>连续 &gt;宽限(3s)时,节点放弃写权限——primary 自降级、standby 拒绝提升(<b>写冻结</b>,宁牺牲可用也不冒双写;瞬时仲裁错误不误伤单写,持续故障才由宽限兼底)。</li>
-      <li><b>相比单仲裁的可用性提升</b>:宕掉<b>少数</b>仲裁者仍能组多数续租、<b>不冻结写</b>,且少数仲裁者的 <code>.fence_token</code> 盘丢也不会复活过期主(多数仍保单调 token);唯<b>失去多数</b>才 fail-safe 冻结。每个仲裁者各自持久化 token 到 <code>&lt;root&gt;/.fence_token</code>,其重启不清零。由此双写窗口被<b>租约安全余量</b>(<code>WITNESS_LEASE_SLACK</code>=500ms)界定——对端只能在我方租约到点后取 token,而我方提前该余量停止信任本地缓存租约(而非 peer-only 的不封顶)。由 <code>test_ha.sh</code> 段 9（过期主重启被挡成 standby + token 持久化）、段 10（杀单 witness → 自降级 → 恢复后恰好一主）、段 11（3 仲裁者宕 1 仍续租不冻、宕 2 破多数才 fail-safe）证明。</li>
+      <li><b>相比单仲裁的可用性提升</b>:宕掉<b>少数</b>仲裁者仍能组多数续租、<b>不冻结写</b>,且少数仲裁者的 <code>.fence_token</code> 盘丢也不会复活过期主(多数仍保单调 token);唯<b>失去多数</b>才 fail-safe 冻结。每个仲裁者各自持久化 token 到 <code>&lt;root&gt;/.fence_token</code>,其重启不清零。由此双写窗口被<b>租约安全余量</b>(<code>WITNESS_LEASE_SLACK</code>=500ms)界定——对端只能在我方租约到点后取 token,而我方提前该余量停止信任本地缓存租约(而非 peer-only 的不封顶)。由 <code>test_ha.sh</code> 段 9（过期主重启被挡成 standby + token 持久化）、段 10（杀单 witness → 自降级 → 恢复后恰好一主）、段 11（3 仲裁者宕 1 仍续租不冻、宕 2 破多数才 fail-safe）、段 13(c)（对端是分区而非宕机时，降级只能靠仲裁证据）证明。</li>
+      <li><b>分区 ≠ 宕机</b>（2026-11-28 由 <code>test_ha.sh</code> 段 13 的黑洞 socket 实测钉住）：分区的形状是<b>握手成功、帧已写出、回话永不到</b>，与被 kill 的 <code>Connection refused</code> 是两套代码——后者在 <code>connect_bounded</code> 里就失败（一帧都发不出），前者只能由<b>读超时</b>把线程放回来（<code>SYNC_REPL_ACK_TIMEOUT</code>=2s、<code>CONTROL_TIMEOUT</code>=2s），故 kill 类用例覆盖不到它。实测：对端进黑洞后 <code>--sync-repl</code> 的一笔写 <b>4.11s</b> 返回（=两个写意图 op × 2s ACK 超时），备机提升 <b>2.80s</b> 完成，都不拖成分钟级；无 witness 时“沉默的对端”与“死亡的对端”证据上不可区分，备机照升、旧主永不得知且照写（段 13(b) 把该窗口钉成断言），配 witness 后同一场地旧主<b>仅凭仲裁证据</b>自降级、写被 <code>E_ROFS</code> 回绝而读仍服务、全程一主（段 13(c)）。async 复制的 tick 失败不再被 <code>Err(_) =&gt; continue</code> 吞掉：每次计一次 <code>ha peer heartbeat failures</code>，首刻打 <code>meta HA: peer … is not answering heartbeats (&lt;原因&gt;)</code>，之后每 <code>PEER_QUIET_REPEAT</code>=20s 复述，恢复即打恢复行；两种传输形状文案互斥（<code>connect failed: …</code> 与 <code>the connection stayed open and said nothing for 2s</code>），段 13(b)/(d) 双向钉住，节流由 <code>peer_quiet_tests</code> 三条单测脱离墙钟钉住。</li>
     </ul>
     <div class="warn"><b>诚实标注：</b>
       <ul>
         <li><b>RPO</b>：默认 async <b>RPO ≈ 500ms</b>，极端故障下最后 &lt;500ms 的写可能丢失；加 <code>--sync-repl</code> 可降到 0。</li>
-        <li><b>没有第三仲裁者就防不住脑裂</b>：严格两节点、不配 <code>--witness</code> 时双写窗口<b>不封顶</b>（CAP 硬边界）；配了即 fail-safe——仲裁者<b>多数派不可达</b>时<b>冻结写</b>而非盲写/盲升，双写窗口收敛到<b>租约安全余量内</b>并保证收敛单主。</li>
+        <li><b>没有第三仲裁者就防不住脑裂</b>：严格两节点、不配 <code>--witness</code> 时双写窗口<b>不封顶</b>（CAP 硬边界），且黑洞 socket 实测（<code>test_ha.sh</code> 段 13(b)）确认：对端被<b>分区</b>与被 <b>kill</b> 在无仲裁者时不可判别，备机照升、旧主照写；配了即 fail-safe——仲裁者<b>多数派不可达</b>时<b>冻结写</b>而非盲写/盲升，双写窗口收敛到<b>租约安全余量内</b>并保证收敛单主（段 13(c)：旧主全程没收到对端一个字，仅凭仲裁证据降级）。</li>
         <li><b>代价</b>：每续租一次向仲裁列表 fan-out；witness 须与内容盘同节点（见上）。（N=1 即单仲裁者，多数派为 1）</li>
       </ul>
     </div>
@@ -4180,7 +4182,7 @@ MAX_FRAME = 1&lt;&lt;28 (256 MiB)：声明超此值的帧直接拒收而非先�
     <h4>传输、HA 与验证</h4>
     <ul>
       <li><b>传输协议</b>：当前为自定义 TCP 帧，非 gRPC。gRPC(tonic/prost)已过 go/no-go 闸门评估（GO，tonic 0.14 免 protoc），但完整集成<b>有意延后</b>——独立可弃的末位项，现协议已正确且被测。</li>
-      <li><b>HA</b>：RPO ≈ 500ms（async；<code>--sync-repl</code> 可降到 0）。真 fencing 依赖第三方仲裁：<code>--witness</code> 多数派仲裁且 <b>fail-safe</b>——仲裁多数派不可达时冻结写而非盲升，primary 持有界租约，双写窗口收敛到租约安全余量内；仅严格两节点<b>不配 witness</b> 时仍无法防脑裂、窗口不封顶（CAP 硬边界）。详见 §18。</li>
+      <li><b>HA</b>：RPO ≈ 500ms（async；<code>--sync-repl</code> 可降到 0）。真 fencing 依赖第三方仲裁：<code>--witness</code> 多数派仲裁且 <b>fail-safe</b>——仲裁多数派不可达时冻结写而非盲升，primary 持有界租约，双写窗口收敛到租约安全余量内；仅严格两节点<b>不配 witness</b> 时仍无法防脑裂、窗口不封顶（CAP 硬边界，黑洞 socket 段 13(b) 实测）；<b>分区 ≠ 宕机</b>：写路径与提升都有读超时兜底（实测 4.11s / 2.80s），async tick 失败不再静默（<code>ha peer heartbeat failures</code> + 首刻告警 + 20s 节流）。详见 §18。</li>
       <li><b>条带</b>：单条饱和链路无吞吐增益，价值在多节点聚合容量；真实多机链路须重测后才可声称收益。</li>
       <li><b>验证环境</b>：全部在 127.0.0.1 回环(模拟 LAN)验证，尚未做真实多机与 fio 级基准。</li>
     </ul>

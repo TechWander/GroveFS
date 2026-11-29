@@ -207,6 +207,7 @@ pub enum Counter {
     HaProofStale,
     HaSyncPushDegrade,
     HaNameStall,
+    HaPeerQuiet,
     ShardRedirect,
     ShardRefuse,
     ShardPlacementErr,
@@ -231,6 +232,7 @@ impl Counter {
         Counter::HaProofStale,
         Counter::HaSyncPushDegrade,
         Counter::HaNameStall,
+        Counter::HaPeerQuiet,
         Counter::ShardRedirect,
         Counter::ShardRefuse,
         Counter::ShardPlacementErr,
@@ -258,6 +260,13 @@ impl Counter {
             Counter::HaProofStale => "ha writes without a fresh proof",
             Counter::HaSyncPushDegrade => "ha sync-repl pushes degraded",
             Counter::HaNameStall => "ha peer name lookups stalled",
+            // Every heartbeat attempt that got NO answer from a configured peer:
+            // the connect failing (a killed node) and the socket staying open while
+            // the peer says nothing (a PARTITION) both count here and differ in the
+            // log line, because the two events have different remedies. It grows per
+            // replicator tick, not per event — a standing stall advances it once a
+            // second or so, which is the point: the rate IS the outage.
+            Counter::HaPeerQuiet => "ha peer heartbeat failures",
             // Sharding (`--shard-ring`): how much of the mount traffic this
             // process did NOT serve, how many management verbs it refused
             // because the tree lives on a peer, and how often the placement
