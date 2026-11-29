@@ -3678,6 +3678,21 @@ fn control_dispatch(
                     // process never enables cannot provide.
                     block.insert("evictedTotal".into(), json!(rt.sweep.total()));
                     block.insert("lastEvictedAt".into(), json!(rt.sweep.last_at()));
+                    // The pool's own accounting, for the one question a
+                    // `max_connections` argument cannot answer locally: did this
+                    // process hold its two sessions, or did mount traffic make it
+                    // connect more? `warmSessions` is the standing-by count and
+                    // must never exceed `warmSessionCap`; `coldOpens` and
+                    // `warmHits` partition every use; `shedSessions` counts the
+                    // returns that were closed instead of hoarded, so a nonzero
+                    // value says "more mounts than two were in flight here" while
+                    // proving the ceiling still held.
+                    let dial = sh.pool_dial();
+                    block.insert("warmSessions".into(), json!(dial.warm));
+                    block.insert("warmSessionCap".into(), json!(dial.cap));
+                    block.insert("coldOpens".into(), json!(dial.cold_opens));
+                    block.insert("warmHits".into(), json!(dial.warm_hits));
+                    block.insert("shedSessions".into(), json!(dial.shed));
                     serde_json::Value::Object(block)
                 }
                 Err(e) => {

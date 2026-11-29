@@ -502,6 +502,191 @@ fn cleanup(control: &str, base: &Path, key_id: &str) {
     }
 }
 
+/// Sessions the server attributes to one lane, by `application_name`.
+///
+/// `pg_stat_activity` counts a WHOLE cluster, so any number read from it is
+/// somebody else's as much as this run's — which is exactly why the shard pool
+/// announces itself: this is the one connection budget whose shape the code
+/// under test decides, and the one number a `max_connections` argument can
+/// therefore be held to.
+fn pg_lane_sessions(pg: &str, name: &str) -> i32 {
+    let mut c = postgres::Client::connect(pg, postgres::NoTls).expect("pg for the lane read");
+    c.query_one(
+        "SELECT count(*)::int4 FROM pg_stat_activity WHERE application_name = $1",
+        &[&name],
+    )
+    .expect("pg_stat_activity by application_name")
+    .get(0)
+}
+
+/// The mount plane's answer for one view: a handle, or the refusal's text.
+type Burst = Result<RemoteMeta, String>;
+
+/// A burst of mounts ABOVE the warm-session cap is served, and the connection
+/// count it costs is the cap — never the burst.
+///
+/// The missing case this closes: `Shard::checkout` answers a mount from one of
+/// the two standing-by sessions `SHARD_POOL_MAX` allows and opens a session
+/// itself when none is free, and `Shard::requeue` keeps those two and CLOSES the
+/// rest. The shape of that policy is pinned in the unit tests
+/// (`remote::meta::shard::tests`), where it can be enumerated exhaustively;
+/// what only a real run can show is that the burst actually MOUNTS instead of
+/// failing, and that the ceiling it promised holds on the server side as well as
+/// in this process's own accounting.
+///
+/// Which of the two counters a use lands on is decided by wall-clock scheduling,
+/// so NOTHING here asserts a cold/warm split — six threads that happen to
+/// serialize would make any such number a lie, and ADR-0007 is the record of
+/// what asserting it cost. The assertions are the three that are true under
+/// every schedule: every mount succeeded, the standing-by count never passed the
+/// cap, and the lane the server sees stayed at the deployment's budget instead
+/// of at the traffic.
+#[test]
+fn a_burst_above_the_warm_cap_is_served_without_growing_the_lane() {
+    let Some(pg) = pg_uri() else {
+        eprintln!("skipping: no PostgreSQL reachable (set GROVEFS_PG_TEST_URI)");
+        return;
+    };
+    let _turn = take_turn(&pg);
+    let tag = format!("s{}b", std::process::id());
+    let n_a = format!("{tag}b1");
+    let n_b = format!("{tag}b2");
+    let scratch = tempfile::Builder::new()
+        .prefix("grovefs_shardkeys_")
+        .tempdir()
+        .unwrap();
+    let (key, key_id) = admin_key(&pg, scratch.path(), &format!("shardtest-{tag}"));
+
+    let m1p = free_port();
+    let m2p = free_port();
+    let ring = format!("{n_a}=127.0.0.1:{m1p},{n_b}=127.0.0.1:{m2p}");
+    let m1 = start(
+        &n_a,
+        &ring,
+        &pg,
+        None,
+        &key,
+        format!("127.0.0.1:{m1p}"),
+        format!("127.0.0.1:{}", free_port()),
+    );
+    let m2 = start(
+        &n_b,
+        &ring,
+        &pg,
+        None,
+        &key,
+        format!("127.0.0.1:{m2p}"),
+        format!("127.0.0.1:{}", free_port()),
+    );
+
+    // Six views, created one at a time: the claim is about the MOUNT burst, and
+    // a `view create` that raced here would put the pin's pool use in the same
+    // window for no reason.
+    let names: Vec<String> = (0..6).map(|i| format!("{tag}v{i}")).collect();
+    for v in &names {
+        m1.gov()
+            .call("view.create", json!({"view": v}))
+            .unwrap_or_else(|e| panic!("create '{v}': {e}"));
+    }
+    let cap = m1.info()["shard"]["warmSessionCap"]
+        .as_u64()
+        .expect("the cap is reported") as i32;
+    assert_eq!(cap, 2, "the shard pool's documented cap moved");
+    // What the two instances are allowed to hold between them, and what the
+    // burst is NOT allowed to turn that into.
+    let budget = 2 * cap;
+
+    // ---- the burst --------------------------------------------------------
+    let mut jobs = Vec::new();
+    for v in names.clone() {
+        let addr = format!("127.0.0.1:{m1p}");
+        jobs.push(std::thread::spawn(move || -> Burst {
+            RemoteMeta::new(&addr, &v).map_err(|e| e.to_string())
+        }));
+    }
+    let mut mounts = Vec::new();
+    for (i, j) in jobs.into_iter().enumerate() {
+        let r = match j.join() {
+            Ok(r) => r,
+            Err(_) => panic!("mount thread '{}' panicked", names[i]),
+        };
+        match r {
+            Ok(m) => mounts.push(m),
+            Err(e) => panic!(
+                "mount '{name}' failed at {i} of a {}-deep burst above a {cap}-session pool: {e}",
+                names.len(),
+                name = names[i]
+            ),
+        }
+    }
+
+    // ---- this process's own accounting says the ceiling held ---------------
+    let d = m1.info()["shard"].clone();
+    let warm = d["warmSessions"].as_u64().expect("warmSessions");
+    let cold = d["coldOpens"].as_u64().expect("coldOpens");
+    let hits = d["warmHits"].as_u64().expect("warmHits");
+    let shed = d["shedSessions"].as_u64().expect("shedSessions");
+    eprintln!("shard_routing: burst dial warm={warm}/{cap} cold={cold} hits={hits} shed={shed}");
+    assert!(
+        (warm as i32) <= cap,
+        "{} sessions stand by in a pool capped at {cap}",
+        warm
+    );
+    // Every use increments exactly ONE of the two, so their sum is the traffic
+    // this instance answered — six mounts plus the pins and the panel reads
+    // above. It is the check that the counters measure the same thing, not a
+    // second copy of a number someone else could move.
+    assert!(
+        hits + cold >= 6,
+        "a burst of six mounts was not counted: hits={hits} cold={cold}"
+    );
+
+    // ---- and the server sees the deployment's budget, not the traffic ------
+    // A shed session is dropped on return, so its backend ends; give the server
+    // a bounded moment to say so, then hold it to the budget.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut seen = pg_lane_sessions(&pg, "grovefs-shard");
+    while seen > budget && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+        seen = pg_lane_sessions(&pg, "grovefs-shard");
+    }
+    assert!(
+        seen <= budget,
+        "a {n}-deep burst against a {cap}-session pool left {seen} sessions on the server for \
+         two instances (budget {budget}); who holds what: {h}",
+        n = names.len(),
+        h = pg_holders(&pg),
+    );
+
+    // The mounts stay open through the check above: a burst that was SERVED must
+    // not have been served by a session that then got closed under it.
+    for (i, v) in names.iter().enumerate() {
+        let m = &mounts[i];
+        m.create_node(ROOT_INO, v, false, Some("k"), 0o0644, UID, GID)
+            .unwrap_or_else(|e| panic!("mount '{v}' answered the handshake and cannot write: {e}"));
+    }
+    drop(mounts);
+    for v in &names {
+        m1.gov()
+            .call("view.rm_base", json!({"view": v}))
+            .expect("teardown");
+    }
+    assert!(
+        placement_rows(&pg, &ring, &n_a, &tag).is_empty(),
+        "the burst left placement rows behind"
+    );
+    // Both ring members were live for the whole case, and neither may have kept
+    // a session past its own pool.
+    for n in [&m1, &m2] {
+        let d = n.info()["shard"].clone();
+        assert!(
+            d["warmSessions"].as_u64().unwrap() <= d["warmSessionCap"].as_u64().unwrap(),
+            "a pool reported more standing by than its cap"
+        );
+    }
+    cleanup(&pg, scratch.path(), &key_id);
+}
+
 #[test]
 fn sqlite_trees_shard_across_two_instances() {
     let Some(pg) = pg_uri() else {
@@ -2640,9 +2825,19 @@ fn a_moved_meta_dir_keeps_serving_the_rows_it_wrote() {
     cleanup(&pg, scratch.path(), &key_id);
 }
 
-// TODO(severity=Medium): the shard path's own `Shard::connect` (SHARD_POOL_MAX
-// warm sessions, opening cold for the rest) still has no EXHAUSTION case. What
-// landed since 2026-11-28 is the other two thirds: `tests/pg_conn_limit.rs` now
+// Closed 2026-11-29: the shard path's own `Shard::connect` (SHARD_POOL_MAX warm
+// sessions, opening cold for the rest) now HAS the exhaustion case —
+// `a_burst_above_the_warm_cap_is_served_without_growing_the_lane`. What made it
+// writable was separating the two halves of the claim: the POLICY (take warm or
+// open, keep two or close) is a pure function of the pool's contents and lives
+// in `remote::meta::shard::tests`, where the burst can be enumerated instead of
+// raced; the COST is a number only the server can give, and it was unreadable
+// until the pool's sessions started naming themselves `grovefs-shard` — a
+// `pg_stat_activity` count without that filter is a whole-cluster total that
+// every other tenant here moves. Measured on the real run: six concurrent mounts
+// against the two-session pool, `warm=2/2 cold=4 hits=28 shed=2`, every mount
+// served, the lane back at its budget.
+// What landed before that, on the other two thirds: `tests/pg_conn_limit.rs`
 // measures the per-view PG lanes at a real ceiling (an open mount keeps
 // working, a refused one answers with the server's reason in bounded time), and
 // `take_turn` here reads `max_connections` plus the live backend count from the

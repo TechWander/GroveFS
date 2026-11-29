@@ -59,6 +59,48 @@ const SHARD_DB_TIMEOUT: Duration = Duration::from_secs(2);
 /// for the measurement that set this number.
 const SHARD_POOL_MAX: usize = 2;
 
+/// What this pool's sessions call themselves on the server.
+///
+/// `pg_stat_activity` is the only place a shared PostgreSQL can answer "which
+/// lane is holding my slots", and without a name every session from a
+/// `meta-server` looks the same as every other. The shard pool is the lane whose
+/// count is a FUNCTION of mount traffic rather than of deployment size, so it is
+/// the one worth naming: an exhaustion case can then count exactly its own
+/// sessions instead of a cluster-wide number that another tenant moves.
+const SESSION_NAME: &str = "grovefs-shard";
+
+/// Take one warm session out of `idle`, or report that none is left.
+///
+/// Returning `None` is the whole contract: the caller then OPENS one rather than
+/// waiting for a slot. A bounded pool that queues is a pool that turns a mount
+/// stall into a parked meta worker, which is the failure ADR-0005 exists to keep
+/// off this path.
+fn take_warm<T>(idle: &mut Vec<T>, dead: impl Fn(&T) -> bool) -> Option<T> {
+    while let Some(c) = idle.pop() {
+        // Reaped by the server (idle timeout, restart) or half-closed: drop it,
+        // try the next, then open cold.
+        if !dead(&c) {
+            return Some(c);
+        }
+    }
+    None
+}
+
+/// Hand a session back: kept while the cap has room, shed otherwise (`false`, and
+/// the caller drops it, closing the socket).
+///
+/// The two halves matter in opposite directions. Shedding is what keeps the
+/// steady state at two connections instead of one per mount ever answered; never
+/// requeueing a dead one is what stops a session the server already forgot from
+/// being handed to the next mount as if it were warm.
+fn put_warm<T>(idle: &mut Vec<T>, item: T, dead: impl Fn(&T) -> bool) -> bool {
+    if dead(&item) || idle.len() >= SHARD_POOL_MAX {
+        return false;
+    }
+    idle.push(item);
+    true
+}
+
 // MEDIUM — the control plane's pools in one `meta-server` process (resolved
 // 2026-11-28, partly by merging and partly by NOT merging). Measured here on a
 // sharded instance with no mount, counting this database's `pg_stat_activity`
@@ -219,6 +261,12 @@ pub struct Shard {
     /// Behind an `Arc` because a `Shard` is cloned into every holder of the
     /// routing answer; the pool is what makes one, not one per clone.
     pool: Arc<parking_lot::Mutex<Vec<postgres::Client>>>,
+    /// Uses that found no warm session and had to connect ([`Shard::checkout`]).
+    cold_opens: Arc<AtomicU64>,
+    /// Uses served by a session this process already had open.
+    warm_hits: Arc<AtomicU64>,
+    /// Sessions handed back over the cap and closed instead of kept.
+    shed: Arc<AtomicU64>,
 }
 
 /// `Debug` by hand: a live `postgres::Client` has nothing an operator should
@@ -235,8 +283,35 @@ impl std::fmt::Debug for Shard {
             .field("origin", &self.origin)
             .field("sweep_ms", &self.sweep_ms)
             .field("pooled", &self.pool.lock().len())
+            .field("cold_opens", &self.cold_opens.load(Ordering::SeqCst))
+            .field("warm_hits", &self.warm_hits.load(Ordering::SeqCst))
+            .field("shed", &self.shed.load(Ordering::SeqCst))
             .finish()
     }
+}
+
+/// The shard pool's shape at one instant, as [`Shard::pool_dial`] reads it.
+///
+/// This exists so an exhaustion case can be answered with a NUMBER instead of a
+/// wall-clock argument. `cold_opens` and `warm_hits` are a partition of every
+/// use since start — a use either found a session already open or had to
+/// connect — while `shed` counts the RETURNS that were over the cap and so were
+/// closed. `warm` is what is standing by RIGHT NOW and `cap` the ceiling it may
+/// never exceed — together they are the assertion a test pins: however many
+/// mounts arrive at once, `warm <= cap` always holds, so this process's
+/// `max_connections` footprint on a shared PostgreSQL is a constant rather than
+/// a traffic curve.
+pub struct PoolDial {
+    /// Sessions currently standing by, never above `cap`.
+    pub warm: usize,
+    /// The ceiling on warm sessions: `SHARD_POOL_MAX`.
+    pub cap: usize,
+    /// Uses that found no warm session and connected.
+    pub cold_opens: u64,
+    /// Uses served by a session this process already had open.
+    pub warm_hits: u64,
+    /// Sessions handed back over the cap and closed instead of kept.
+    pub shed: u64,
 }
 
 /// The name shape a ring entry and a placement row share: a plain identifier, no
@@ -365,7 +440,24 @@ impl Shard {
             origin,
             sweep_ms: DEFAULT_SHARD_SWEEP_MS,
             pool: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            cold_opens: Arc::new(AtomicU64::new(0)),
+            warm_hits: Arc::new(AtomicU64::new(0)),
+            shed: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    /// The pool as an operator sees it: sessions standing by, the cap on them,
+    /// and how the traffic so far was met — every use was answered either by a
+    /// session already open (`warm`) or by a connect (`cold`), and a return over
+    /// the cap was closed (`shed`) rather than hoarded.
+    pub fn pool_dial(&self) -> PoolDial {
+        PoolDial {
+            warm: self.pool.lock().len(),
+            cap: SHARD_POOL_MAX,
+            cold_opens: self.cold_opens.load(Ordering::SeqCst),
+            warm_hits: self.warm_hits.load(Ordering::SeqCst),
+            shed: self.shed.load(Ordering::SeqCst),
+        }
     }
 
     /// The placement re-read interval, in milliseconds.
@@ -739,7 +831,8 @@ impl Shard {
             .parse()
             .map_err(|e| format!("cannot parse the control-plane URI: {e}"))?;
         cfg.connect_timeout(SHARD_DB_TIMEOUT)
-            .tcp_user_timeout(SHARD_DB_TIMEOUT * 2);
+            .tcp_user_timeout(SHARD_DB_TIMEOUT * 2)
+            .application_name(SESSION_NAME);
         let mut c = cfg.connect(postgres::NoTls).map_err(|e| {
             format!(
                 "cannot reach the shard control plane for view placement ({}) — which \
@@ -774,17 +867,17 @@ impl Shard {
     /// while any one of them alone passed. Warm sessions plus a lock-free read is
     /// the fix for both halves of that.
     fn checkout(&self) -> Result<postgres::Client, String> {
-        loop {
-            let warm = self.pool.lock().pop();
-            match warm {
-                None => break,
-                // Reaped by the server (idle timeout, restart) or half-closed:
-                // drop it, try the next, then connect cold.
-                Some(c) if c.is_closed() => continue,
-                Some(c) => return Ok(c),
+        let warm = take_warm(&mut self.pool.lock(), |c| c.is_closed());
+        match warm {
+            Some(c) => {
+                self.warm_hits.fetch_add(1, Ordering::SeqCst);
+                Ok(c)
+            }
+            None => {
+                self.cold_opens.fetch_add(1, Ordering::SeqCst);
+                self.connect()
             }
         }
-        self.connect()
     }
 
     /// Hand a session back, bounded at [`SHARD_POOL_MAX`]: a burst above that is
@@ -793,12 +886,11 @@ impl Shard {
     /// grows with how many mounts this process has answered. A closed client is
     /// never requeued.
     fn requeue(&self, c: postgres::Client) {
-        if c.is_closed() {
-            return;
-        }
-        let mut p = self.pool.lock();
-        if p.len() < SHARD_POOL_MAX {
-            p.push(c);
+        if !put_warm(&mut self.pool.lock(), c, |c| c.is_closed()) {
+            // Over the cap, or dead: this is where a burst stops costing the
+            // server anything, so it is counted — `shed > 0` is the pool saying
+            // "more than two mounts were in flight at once here".
+            self.shed.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -1098,6 +1190,83 @@ mod tests {
         assert!(parse_ring("m1=a:1,m1=b:1").is_err());
         assert!(parse_ring("  ").is_err());
         assert!(parse_ring("too long a name!!=a:1").is_err());
+    }
+
+    /// The pool's two rules, tested on the pure functions rather than on a live
+    /// PostgreSQL: a burst above the cap is SERVED and then shed, and the steady
+    /// state never grows. An exhaustion case in `tests/shard_routing.rs` can only
+    /// pin the outcome (all mounts succeed, the standing-by count stays at the
+    /// cap) because which use connected and which was served warm is decided by
+    /// wall-clock scheduling — the flake lesson ADR-0007 wrote down. The shape of
+    /// the policy is not scheduling-dependent, so it is pinned here, with `-1` as
+    /// the sentinel for "the server already forgot this session".
+    #[test]
+    fn a_burst_above_the_cap_is_served_then_shed() {
+        // Six mounts arrive at once against a cold pool: every one of them finds
+        // nothing standing by, because none has returned yet. The contract is
+        // that `take_warm` says `None` and the caller OPENS — a pool that queued
+        // would park a meta worker, which is what this path refuses to do.
+        let mut idle: Vec<i32> = Vec::new();
+        for _ in 0..6 {
+            assert_eq!(take_warm(&mut idle, |c| *c < 0), None);
+        }
+        // All six come back. Two are kept; four are closed.
+        let mut kept = 0;
+        for session in 0..6 {
+            if put_warm(&mut idle, session, |c| *c < 0) {
+                kept += 1;
+            }
+        }
+        assert_eq!(kept, SHARD_POOL_MAX);
+        assert_eq!(idle.len(), SHARD_POOL_MAX);
+
+        // The next mount is served from the pool instead of connecting, and the
+        // count still does not move when it hands its session back. Last in,
+        // first out: the two most recent returns are the two that answer.
+        assert_eq!(take_warm(&mut idle, |c| *c < 0), Some(1));
+        assert_eq!(take_warm(&mut idle, |c| *c < 0), Some(0));
+        assert_eq!(take_warm(&mut idle, |c| *c < 0), None);
+        assert!(put_warm(&mut idle, 7, |c| *c < 0));
+        assert!(put_warm(&mut idle, 8, |c| *c < 0));
+        assert_eq!(idle.len(), SHARD_POOL_MAX);
+    }
+
+    /// A session the server reaped is never handed to the next mount as if it
+    /// were warm: `take_warm` skips past it and keeps looking, and `put_warm`
+    /// refuses it outright.
+    #[test]
+    fn a_reaped_session_is_neither_handed_out_nor_kept() {
+        let mut idle: Vec<i32> = vec![3, -1];
+        // The dead one is on top: it is dropped, the live one underneath answers.
+        assert_eq!(take_warm(&mut idle, |c| *c < 0), Some(3));
+        assert!(idle.is_empty());
+
+        // A pool of nothing but dead sessions is an empty pool — `None`, so the
+        // caller opens, rather than a live-but-forgotten session.
+        let mut reaped: Vec<i32> = vec![-1, -1];
+        assert_eq!(take_warm(&mut reaped, |c| *c < 0), None);
+        assert!(reaped.is_empty());
+
+        // And one never goes back in.
+        let mut full: Vec<i32> = Vec::new();
+        assert!(!put_warm(&mut full, -1, |c| *c < 0));
+        assert!(full.is_empty());
+    }
+
+    /// The panel `store.info` renders starts at rest: nothing standing by, the
+    /// cap published beside it, every counter at zero. A deployment that cannot
+    /// say which lane its connections came from is the reason the counters exist,
+    /// so their initial shape is part of the contract, not an accident of `new()`.
+    #[test]
+    fn pool_dial_reports_the_cap_before_any_traffic() {
+        let s = ring("a=10.0.0.1:50053,b=10.0.0.2:50053", "a", "s");
+        let d = s.pool_dial();
+        assert_eq!((d.warm, d.cap), (0, SHARD_POOL_MAX));
+        assert_eq!((d.cold_opens, d.warm_hits, d.shed), (0, 0, 0));
+        // Clones share ONE pool and one set of counters — the `Arc` is what makes
+        // a `Shard` cloned into every route holder describe one connection budget.
+        let c = s.clone();
+        assert_eq!(c.pool_dial().cap, SHARD_POOL_MAX);
     }
 
     /// The placement sweep interval is configuration, not a constant: it
