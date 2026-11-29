@@ -56,7 +56,9 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::server_ext::MetaRuntime;
+use super::server_ext::{
+    accept_window, claim_reserve, note_fd_refusal, refill_reserve, rst, MetaRuntime,
+};
 
 /// 每轮 `epoll_wait` 最多取回的事件数（treedb 同值）。
 const MAX_EVENTS: usize = 1024;
@@ -781,6 +783,10 @@ impl EventLoop {
 
     fn run(&mut self) -> io::Result<()> {
         loop {
+            // 每轮先试着把预留拿回来：它的价值就在「手上刚好有一只空闲 fd」，而唯一能
+            // 保证这一点的时机是本轮 accept 之前——否则一只刚被释放的 fd 会被一笔正常连接
+            // 花掉，下一笔就拒不动了（实测见 `server_ext::claim_reserve`）。
+            refill_reserve();
             let n = unsafe {
                 libc::epoll_wait(
                     self.ep,
@@ -864,13 +870,20 @@ impl EventLoop {
 
     fn accept(&mut self) {
         for _ in 0..ACCEPT_BURST {
-            let raw = unsafe {
-                libc::accept4(
-                    self.listen_fd,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
-                )
+            // 预留是全进程一只，本面每条循环都在 accept 同一个 listener：一次拒绝里
+            // `close(预留)` 腾出的那个号，可能被另一条循环的普通 accept 花掉，还回来
+            // 就再也补不上预留了（实测见 `server_ext::accept_window`）。所以普通
+            // accept 也要占住这个窗口——占一次系统调用，不多占。
+            let raw = {
+                let _window = accept_window();
+                unsafe {
+                    libc::accept4(
+                        self.listen_fd,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                    )
+                }
             };
             if raw < 0 {
                 let e = last_os();
@@ -878,9 +891,12 @@ impl EventLoop {
                     // EAGAIN == EWOULDBLOCK on Linux: backlog already drained, normal end.
                     Some(libc::EAGAIN) => {}
                     // fd 耗尽：比线程模型温和得多（那时先撞的是线程上限），但必须显式记一
-                    // 笔——静默丢连接是最难查的故障形状。
+                    // 笔——静默丢连接是最难查的故障形状。这里不只在日志上记一笔：用预留的
+                    // 那只 fd 把这条从 backlog 里取出来立刻 RST，客户端拿到明确失败而不是
+                    // 永远等不到应答（见 [`open_reserve`]）。
                     Some(libc::EMFILE) | Some(libc::ENFILE) => {
-                        eprintln!("meta accept failed: {e} (fd limit; raise LimitNOFILE)")
+                        self.reject_over_limit(&e);
+                        return;
                     }
                     _ => eprintln!("meta accept failed: {e}"),
                 }
@@ -923,6 +939,59 @@ impl EventLoop {
             self.conns.insert(fd, c.clone());
             locked(&self.shared.conns).insert(fd, (id, c));
         }
+    }
+
+    /// fd 撞上限时把这一条**明确拒掉**。见 [`claim_reserve`]：手上没有空闲 fd 就 accept
+    /// 不出这条连接，更没法拒它——所以先付掉预留换一次 `accept4` 的机会，取出来立刻
+    /// RST，再把预留拿回来。预留付不起时退回旧形状（只记一行日志），不假装能拒绝。
+    ///
+    /// 为什么不能什么都不做：内核已经替应用做完三次握手，连接停在 backlog 里电平触发地
+    /// 可读；不取出来既不进展也不报错，现象是「客户端连上了却永远等不到应答」（实测于
+    /// ADR-0010 §2）。
+    fn reject_over_limit(&mut self, e: &io::Error) {
+        // 整个「付预留 → accept → RST → 放掉 → 补预留」必须是一段不分开的窗口，否则
+        // 腾出来的号会被别的循环拿去接一笔真连接，预留就此有去无回。
+        let _window = accept_window();
+        let mut slot = claim_reserve();
+        if slot < 0 {
+            // 手上没预留：先补一次再说（上一笔拒绝的 socket 那时可能还没 `drop`）。
+            refill_reserve();
+            slot = claim_reserve();
+        }
+        if slot < 0 {
+            eprintln!("meta accept failed: {e} (fd limit; raise LimitNOFILE)");
+            return;
+        }
+        unsafe {
+            let _ = libc::close(slot);
+        }
+        let raw = unsafe {
+            libc::accept4(
+                self.listen_fd,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            )
+        };
+        if raw < 0 {
+            // 预留也没换来连接：backlog 已空（别的循环刚取走）或真的一个空闲都没有。
+            // 补回预留，退回旧形状——至少这条的错号还在日志里，不拿 RST 去假装成功。
+            let again = last_os();
+            refill_reserve();
+            eprintln!("meta accept failed: {again} (fd limit; raise LimitNOFILE)");
+            return;
+        }
+        // `from_raw_fd` 拿回所有权：`rst` 挂上 `SO_LINGER(on, 0)`，下面 `drop` 就发 RST。
+        let sock = unsafe { TcpStream::from_raw_fd(raw) };
+        rst(&sock);
+        let n = note_fd_refusal();
+        eprintln!(
+            "meta epoll: fd limit reached, connection reset (refused #{n}; raise LimitNOFILE)"
+        );
+        // 先还 fd、再补预留：`sock` 还活着时进程仍然满员，这时预留补不上，下一笔就
+        // 拒不动了（本项第一版实测就是这个形状：只成功拒掉一两笔，之后退回旧形状）。
+        drop(sock);
+        refill_reserve();
     }
 
     fn on_readable(&mut self, fd: RawFd) {
@@ -1183,19 +1252,7 @@ impl Conn {
 
     /// 立即关闭：先挂 `SO_LINGER(on, 0)`，`drop` 时即发 RST。
     fn force_close(&self) {
-        let l = libc::linger {
-            l_onoff: 1,
-            l_linger: 0,
-        };
-        let _ = unsafe {
-            libc::setsockopt(
-                self.fd,
-                libc::SOL_SOCKET,
-                libc::SO_LINGER,
-                &l as *const libc::linger as *const libc::c_void,
-                std::mem::size_of::<libc::linger>() as libc::socklen_t,
-            )
-        };
+        rst(&self.sock);
     }
 
     /// 从缓冲区切出尽可能多的完整请求帧。够一帧才消费，不够就把字节留着等下一轮。

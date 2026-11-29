@@ -2263,6 +2263,277 @@ fn frame_panics_report() -> Option<u64> {
     }
 }
 
+// --- REFUSALS AT A RESOURCE LIMIT -----------------------------------------
+//
+// Two limits can be spent at the exact moment the kernel hands over a new
+// connection, and an operator's next action differs between them, so they get
+// two counters instead of one:
+//
+// * `EMFILE`/`ENFILE` from `accept` -> `fdRefusals` -> "raise `LimitNOFILE`";
+// * the OS refusing a connection thread -> `spawnRefusals` -> "the thread
+//   budget is the wall" (`LimitNPROC`, `RLIMIT_AS`, a cgroup `pids.max`).
+//
+// Both are process-wide and shared by the two planes (epoll loops and
+// thread-per-connection), for the same reason `framePanics` is process-wide:
+// the question being answered is about this process, not about which loop was
+// unlucky enough to see the wall. Neither counter measures availability — a
+// refusal is still a refused client. What they pin down is the FAILURE SHAPE:
+// every one of them also prints exactly one stderr line naming the cause, so
+// "we hit the ceiling" is something an operator can read from `store.info`
+// instead of having to have been watching the log when it happened, and the
+// shape this file guarantees (refuse explicitly, never accept-into-a-void) is
+// checkable rather than assumed.
+static FD_REFUSALS: AtomicU64 = AtomicU64::new(0);
+static SPAWN_REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+/// The process-wide reserve slot; see [`claim_reserve`] and [`refill_reserve`].
+static RESERVE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// `store.info`'s `fdRefusals`: new connections refused at the fd ceiling.
+pub(super) fn fd_refusals() -> u64 {
+    FD_REFUSALS.load(Ordering::Relaxed)
+}
+
+/// `store.info`'s `spawnRefusals`: new connections refused because no thread
+/// could be started for them (the thread-per-connection shape only).
+pub(super) fn spawn_refusals() -> u64 {
+    SPAWN_REFUSALS.load(Ordering::Relaxed)
+}
+
+/// Count one refusal and return its ordinal — the `refused #<n>` in the stderr
+/// line, so log and counter can be reconciled by eye.
+fn note_refusal(c: &AtomicU64) -> u64 {
+    c.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// The fd-ceiling count for the shared counter. The epoll plane's accept path
+/// calls this from [`crate::remote::meta::epoll`].
+pub(super) fn note_fd_refusal() -> u64 {
+    note_refusal(&FD_REFUSALS)
+}
+
+/// One spare fd, held for the moment it is needed: `/dev/null` read-only, so it
+/// costs nothing to keep and never blocks.
+///
+/// Why a refusal needs it: with `EMFILE` already hit the process holds every fd
+/// it is allowed, so `accept` cannot even run — there is no number to put the
+/// new socket into. The kernel has finished the three-way handshake by then and
+/// the connection sits in the backlog, level-triggered readable: not taking it
+/// neither progresses nor errors, and the client sees "connected, then nothing,
+/// forever". Measured 2026-11-29 (`RLIMIT_NOFILE=128`, real `M_OPEN` handshake
+/// plus one `getattr` per connection): the 86th connection got no answer within
+/// 5 s while the server stayed alive. Paying the reserve buys exactly one
+/// `accept`, which is then answered with an RST (see [`rst`]), and the reserve
+/// is refilled. A `-1` return means even the reserve could not be opened; the
+/// callers then log the refusal they could not send instead of pretending.
+pub(super) fn open_reserve() -> std::os::unix::io::RawFd {
+    // A literal path: the `CString` cannot fail, and if it somehow did the only
+    // honest answer is "no reserve".
+    let c = match std::ffi::CString::new("/dev/null") {
+        Ok(v) => v,
+        Err(_) => return -1,
+    };
+    unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) }
+}
+
+/// The reserve, ONE per process (`-1` = none in hand). Every accept loop in the
+/// process — both planes, `LOOPS` loops each — claims the same slot, for two
+/// reasons:
+///
+/// * the cost is one fd and it must not multiply with the loop count;
+/// * one slot can only be spent once. Per-loop reserves measured 2026-11-29
+///   (`tests/fd_pressure.rs`, `RLIMIT_NOFILE=128`) turned into the shape they are
+///   meant to remove: loop A paid its reserve to accept a real connection, could
+///   not refill it (the ceiling again, the slot now belongs to that connection)
+///   and so could no longer refuse anything — every later client hung.
+///
+/// A refusal is therefore: [`accept_window`] → `claim_reserve` (the only free slot
+/// we own) → `accept` → RST → `drop` → `refill_reserve`. The net cost is zero,
+/// which is why one slot serves the whole process.
+pub(super) fn claim_reserve() -> std::os::unix::io::RawFd {
+    RESERVE.swap(-1, Ordering::AcqRel)
+}
+
+/// Take back a reserve if any slot is free, and — this is the part that decides
+/// whether refusals stay possible — do it BEFORE the next `accept` can spend that
+/// slot on a real connection. Called once per event-loop tick and on the idle
+/// sleep of the stoppable accept loops; a refusal path also calls it once before
+/// giving up, and every refusal path calls it INSIDE [`accept_window`] after it
+/// has dropped the socket it reset.
+///
+/// What it honestly cannot do: manufacture a slot. With the ceiling held by live
+/// connections and no fd ever released, there is no `accept` at all, so the
+/// refusal degrades to the log line the callers print. That is the boundary of
+/// this trick, stated rather than papered over.
+pub(super) fn refill_reserve() {
+    if RESERVE.load(Ordering::Relaxed) >= 0 {
+        return;
+    }
+    let fd = open_reserve();
+    if fd < 0 {
+        return; // still at the ceiling; whoever frees a slot next tick claims it
+    }
+    // Only the empty case may be filled: a competing loop got there first, and
+    // the extra fd we just opened must go back or the reserve itself becomes the
+    // leak it was meant to prevent.
+    if RESERVE
+        .compare_exchange(-1, fd, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        unsafe {
+            let _ = libc::close(fd);
+        }
+    }
+}
+
+/// The fd-affording window: one lock, held across any sequence that frees an fd
+/// and expects to be the one that gets it back.
+///
+/// Why it is needed: closing the reserve makes exactly ONE descriptor free, and
+/// `accept` is not the only thing in the process that wants a number. With two
+/// event loops per plane both accepting from the same listener, the slot freed by
+/// loop A's `close(reserve)` was taken by loop B's ordinary `accept4` — a real
+/// connection, kept open by a live mount, so the number never came back. A
+/// measured run on 2026-11-29 (`tests/fd_pressure.rs`, `RLIMIT_NOFILE=128`,
+/// `GROVEFS_META_THREADS` off) refused 5 connections and then went back to the
+/// very shape the reserve exists to remove: `attempts=86`, `NO ANSWER WITHIN
+/// 5000ms`, and a stderr full of `accept failed: Too many open files ... (fd
+/// limit; raise LimitNOFILE)` — the fallback lines, printed because there was no
+/// reserve left to pay for a refusal.
+///
+/// So: an ordinary `accept` takes it for the duration of the one syscall, and a
+/// refusal takes it for `close → accept → RST → drop → refill`. Inside that
+/// window nothing else in the accept path can spend the freed number, which is
+/// what makes `refill_reserve` after a refusal succeed. Neither holder can block
+/// while holding it (the listener is non-blocking on every path that takes it),
+/// and the lock is never nested, so the cost is one uncontended mutex per
+/// connection setup.
+///
+/// Poison is ignored on purpose: a panic inside an accept would otherwise leave
+/// the window permanently held and the port permanently deaf, which is a worse
+/// failure than the one that panicked.
+pub(super) fn accept_window() -> std::sync::MutexGuard<'static, ()> {
+    static WINDOW: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    WINDOW
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Make this socket send **RST** rather than FIN on its next `drop`/`close`, so
+/// the peer's `connect`/first read fails with `ECONNRESET` instead of waiting on
+/// a connection that will never be answered. Same technique the epoll plane uses
+/// for a connection it must retire with bytes still queued.
+pub(super) fn rst(sock: &TcpStream) {
+    use std::os::unix::io::AsRawFd;
+    let l = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    let _ = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            &l as *const libc::linger as *const libc::c_void,
+            std::mem::size_of::<libc::linger>() as libc::socklen_t,
+        )
+    };
+}
+
+/// Did this error mean "no fd left to put a socket into" (`EMFILE` per process,
+/// `ENFILE` system-wide)? `ErrorKind` is not specific enough here — both map to
+/// `Other` on the std versions this crate is built against.
+fn over_fd_limit(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::EMFILE) | Some(libc::ENFILE)
+    )
+}
+
+/// Take one connection out of the backlog and refuse it explicitly. See
+/// [`open_reserve`] for why this is impossible without a paid-for fd; without
+/// the rescue the client's only signal is a timeout.
+///
+/// `plane` is the log-line name (`"meta"`, `"control"`). Works for both the
+/// blocking `incoming()` shape and the stoppable non-blocking one: the error we
+/// are reacting to only occurs when a connection IS pending, so the extra
+/// `accept` cannot park the loop.
+fn refuse_over_limit(listener: &TcpListener, plane: &str, e: &io::Error) {
+    // The window FIRST: paying the reserve only buys the refusal if no other
+    // accept spends the freed number before ours does (see [`accept_window`]).
+    // A refusal reached from the blocking `incoming()` loop is the one shape
+    // that is only partly covered: that loop's own accept sits inside the
+    // iterator and cannot take the window (it would hold it while parked), so
+    // another thread blocked in `incoming()` could still be handed the freed
+    // number. It costs one legitimate connection, and the next tick's
+    // `refill_reserve` takes the reserve back; what must never happen — the
+    // reserve going out to a real connection for good — needs two loops
+    // accepting from the same listener, which is the event-loop shape covered
+    // above.
+    let _window = accept_window();
+    let mut slot = claim_reserve();
+    if slot < 0 {
+        refill_reserve();
+        slot = claim_reserve();
+    }
+    if slot < 0 {
+        eprintln!("{plane} accept failed: {e} (fd limit; raise LimitNOFILE)");
+        return;
+    }
+    unsafe {
+        let _ = libc::close(slot);
+    }
+    match listener.accept() {
+        // `s` drops at the end of the arm, which is where the RST goes out.
+        Ok((s, _)) => {
+            rst(&s);
+            let n = note_fd_refusal();
+            eprintln!("{plane}: fd limit reached, connection reset (refused #{n}; raise LimitNOFILE)");
+        }
+        // The reserve bought no socket after all (something else in the process
+        // took the freed slot first, or the peer gave up). Keep the real errno in
+        // the log; do not claim a reset that was never sent.
+        Err(again) => {
+            eprintln!("{plane} accept failed: {again} (fd limit; raise LimitNOFILE)")
+        }
+    }
+    refill_reserve();
+}
+
+/// One thread for one accepted connection — but only if the OS hands one over.
+///
+/// `thread::spawn` PANICS when it cannot allocate a thread, and a panic inside
+/// an accept loop costs the whole plane: the loop thread dies, the listener it
+/// owns drops, the port stops answering for everyone instead of for the one
+/// client that could not be served. So the failure is handled here instead:
+/// reset that socket (the caller gets `ECONNRESET` rather than a handshake that
+/// is never answered), log the cause once, count it in [`SPAWN_REFUSALS`], and
+/// let the loop keep running at reduced capacity.
+///
+/// The fd is handed over as a number and re-wrapped INSIDE the thread on
+/// purpose: on the error path `spawn` drops its closure, and a closure owning a
+/// `TcpStream` would drop it there — a FIN, which is precisely the silent shape
+/// this function exists to prevent. Owning the number lets the caller reset it.
+/// `into_raw_fd` makes this the only owner, so exactly one of the two paths
+/// reclaims it.
+fn spawn_conn(plane: &str, s: TcpStream, run: impl FnOnce(TcpStream) + Send + 'static) -> bool {
+    use std::os::unix::io::{FromRawFd, IntoRawFd};
+    let fd = s.into_raw_fd();
+    let task = move || run(unsafe { TcpStream::from_raw_fd(fd) });
+    match thread::Builder::new().spawn(task) {
+        Ok(_) => true,
+        Err(e) => {
+            let sock = unsafe { TcpStream::from_raw_fd(fd) };
+            rst(&sock);
+            let n = note_refusal(&SPAWN_REFUSALS);
+            eprintln!(
+                "{plane}: cannot start a connection thread ({e}); connection reset (refused #{n})"
+            );
+            false
+        }
+    }
+}
+
 /// How many `view → instance` pairs one sweep line may name. Past that the
 /// count is the fact and the names are noise, so the tail collapses.
 const EVICT_LINE_PAIRS: usize = 8;
@@ -2486,12 +2757,28 @@ fn accept_loop_stoppable(
         eprintln!("meta {plane}: cannot arm the stoppable accept loop: {e}");
         return false;
     }
+    // The refusal slot is process-wide and lives in `RESERVE`; this loop only
+    // tries to hold on to it while it has nothing to do, so a released fd is
+    // claimed for refusing before some other accept can spend it on a real
+    // connection.
     while !rt.stopping() {
-        match listener.accept() {
+        // The window covers the syscall itself, not the connection handling
+        // after it, so an idle loop never holds it and a refusal in the other
+        // plane waits one `accept` at most.
+        let got = {
+            let _window = accept_window();
+            listener.accept()
+        };
+        match got {
             Ok((s, _)) => on_conn(s, rt.clone()),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                refill_reserve();
                 thread::sleep(std::time::Duration::from_millis(5));
             }
+            // The fd ceiling: a pending connection the loop cannot be handed a
+            // number for. Refuse it explicitly rather than leaving it in the
+            // backlog, where the client's only signal is a timeout.
+            Err(e) if over_fd_limit(&e) => refuse_over_limit(listener, plane, &e),
             Err(e) => eprintln!("meta {plane} accept failed: {e}"),
         }
     }
@@ -2505,7 +2792,7 @@ fn accept_loop_meta(listener: TcpListener, rt: Arc<MetaRuntime>) {
     if rt.stop_armed()
         && accept_loop_stoppable(&listener, rt.clone(), "meta", |s, rt| {
             crate::remote::enable_tcp_keepalive(&s);
-            thread::spawn(move || {
+            spawn_conn("meta", s, move |s| {
                 if let Err(e) = handle_meta_conn(s, rt) {
                     if e.kind() != io::ErrorKind::UnexpectedEof {
                         eprintln!("meta conn error: {e}");
@@ -2527,7 +2814,7 @@ fn accept_loop_meta(listener: TcpListener, rt: Arc<MetaRuntime>) {
                 // (subscriber removal → idle eviction) can run.
                 crate::remote::enable_tcp_keepalive(&s);
                 let rt = rt.clone();
-                thread::spawn(move || {
+                spawn_conn("meta", s, move |s| {
                     if let Err(e) = handle_meta_conn(s, rt) {
                         if e.kind() != io::ErrorKind::UnexpectedEof {
                             eprintln!("meta conn error: {e}");
@@ -2535,6 +2822,7 @@ fn accept_loop_meta(listener: TcpListener, rt: Arc<MetaRuntime>) {
                     }
                 });
             }
+            Err(e) if over_fd_limit(&e) => refuse_over_limit(&listener, "meta", &e),
             Err(e) => eprintln!("meta accept failed: {e}"),
         }
     }
@@ -2589,7 +2877,7 @@ fn accept_loop_gov(listener: TcpListener, rt: Arc<MetaRuntime>) {
     if rt.stop_armed()
         && accept_loop_stoppable(&listener, rt.clone(), "control", |s, rt| {
             crate::remote::enable_tcp_keepalive(&s);
-            thread::spawn(move || {
+            spawn_conn("control", s, move |s| {
                 if let Err(e) = handle_gov_conn(s, &rt) {
                     if e.kind() != io::ErrorKind::UnexpectedEof {
                         eprintln!("control conn error: {e}");
@@ -2610,7 +2898,7 @@ fn accept_loop_gov(listener: TcpListener, rt: Arc<MetaRuntime>) {
                 // went away (~2 min).
                 crate::remote::enable_tcp_keepalive(&s);
                 let rt = rt.clone();
-                thread::spawn(move || {
+                spawn_conn("control", s, move |s| {
                     if let Err(e) = handle_gov_conn(s, &rt) {
                         if e.kind() != io::ErrorKind::UnexpectedEof {
                             eprintln!("control conn error: {e}");
@@ -2618,6 +2906,7 @@ fn accept_loop_gov(listener: TcpListener, rt: Arc<MetaRuntime>) {
                     }
                 });
             }
+            Err(e) if over_fd_limit(&e) => refuse_over_limit(&listener, "control", &e),
             Err(e) => eprintln!("control accept failed: {e}"),
         }
     }
@@ -3746,6 +4035,14 @@ fn control_dispatch(
                 // happened; the counter and the one-line-per-panic log entry
                 // name the same events, so each proves the other.
                 "framePanics": frame_panics_report(),
+                // Did the plane refuse new connections instead of leaving them
+                // unanswered? These two are the same fact `framePanics` is for
+                // panics: one line on stderr per event naming the cause, and a
+                // number here so an operator can tell "we are at the fd ceiling"
+                // from "the network is down" without having been watching the log
+                // when it happened. See the `FD_REFUSALS` block above.
+                "fdRefusals": fd_refusals(),
+                "spawnRefusals": spawn_refusals(),
                 // What the audit trail costs this deployment, as configured:
                 // `null` means rows are kept until an operator purges them by
                 // hand, which is the fact the console's audit page should say
@@ -7537,7 +7834,28 @@ fn subscribe_buckets(rt: &MetaRuntime, view: &str) -> Vec<String> {
 /// `meta_work`) through a frame queue instead of a socket.
 fn handle_meta_conn(stream: TcpStream, rt: Arc<MetaRuntime>) -> io::Result<()> {
     stream.set_nodelay(true)?;
-    let mut reader = BufReader::new(stream.try_clone()?);
+    // The mount-plane thread shape usually hits the fd ceiling HERE rather than
+    // in `accept`: serving one of these connections costs two fds (the socket,
+    // plus a clone for the buffered reader), so the second one is what runs out
+    // first. That is the same wall the accept loops refuse at, so it is refused
+    // the same way — reset and counted — instead of letting the client's first
+    // read discover what the kernel does with a socket that still holds unread
+    // bytes. The governance plane needs no such branch: `handle_gov_conn` reads
+    // and writes the same socket, so it costs one fd and walls at `accept`.
+    let reader_sock = match stream.try_clone() {
+        Ok(s) => s,
+        Err(e) => {
+            if over_fd_limit(&e) {
+                rst(&stream);
+                let n = note_fd_refusal();
+                eprintln!(
+                    "meta: fd limit reached, connection reset (refused #{n}; raise LimitNOFILE)"
+                );
+            }
+            return Err(e);
+        }
+    };
+    let mut reader = BufReader::new(reader_sock);
     let mut writer = stream;
 
     // First frame distinguishes a client from a peer's replication control
@@ -10618,5 +10936,83 @@ mod msg_shape_tests {
              line continuation instead):\n{}",
             offenders.join("\n")
         );
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+    use std::io::Read;
+
+    /// Which errno means "the fd budget is spent", and which only means "no
+    /// connection is waiting right now". Both accept loops branch on this, so
+    /// either answer can be wrong in a way an operator pays for: treating
+    /// `EAGAIN` as the wall puts a refusal line in the log once per idle tick,
+    /// treating `EMFILE` as transient leaves the client in the shape this
+    /// machinery exists to remove (handshaked, queued, never answered).
+    #[test]
+    fn only_emfile_and_enfile_are_the_fd_wall() {
+        for code in [libc::EMFILE, libc::ENFILE] {
+            assert!(
+                over_fd_limit(&io::Error::from_raw_os_error(code)),
+                "errno {code} is the fd wall"
+            );
+        }
+        for code in [libc::EAGAIN, libc::ECONNABORTED, libc::EINTR] {
+            assert!(
+                !over_fd_limit(&io::Error::from_raw_os_error(code)),
+                "errno {code} is not the fd wall"
+            );
+        }
+    }
+
+    /// The two primitives a refusal is built from, proven on their own:
+    /// the reserve must be a live fd (one freed `accept` can be paid with), and
+    /// the reset must actually reach the peer — a `SO_LINGER` typo otherwise
+    /// degrades into a silent FIN, which is the very shape under test.
+    #[test]
+    fn the_reserve_is_a_live_fd_and_the_reset_reaches_the_peer() {
+        let r = open_reserve();
+        assert!(r >= 0, "the reserve must open");
+        let mut b = [0u8; 1];
+        let n = unsafe { libc::read(r, b.as_mut_ptr() as *mut libc::c_void, 1) };
+        assert_eq!(n, 0, "/dev/null reads as EOF; a negative rc is not a usable fd");
+        unsafe {
+            let _ = libc::close(r);
+        }
+
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (peer, _) = l.accept().unwrap();
+        rst(&peer);
+        drop(peer);
+        let mut sink = [0u8; 1];
+        let e = client
+            .read(&mut sink)
+            .expect_err("a reset socket must not read as a clean close");
+        assert_eq!(
+            e.kind(),
+            io::ErrorKind::ConnectionReset,
+            "the peer must see ECONNRESET, not EOF"
+        );
+    }
+
+    /// One refusal, one increment, one line: the `refused #<n>` an operator
+    /// greps IS the counter value, so `store.info` and the log can be reconciled
+    /// by eye — the same discipline `framePanics` was held to in ADR-0009.
+    ///
+    /// Consecutive rather than exact: this counter is process-wide on purpose,
+    /// and the cases that share the binary may each have refused something.
+    #[test]
+    fn each_refusal_moves_the_counter_it_is_logged_under() {
+        let a = note_fd_refusal();
+        let b = note_fd_refusal();
+        assert_eq!(b, a + 1, "fd-ceiling ordinals are consecutive");
+        assert!(
+            fd_refusals() >= b,
+            "the reported count never lags the last logged refusal"
+        );
+        let s = note_refusal(&SPAWN_REFUSALS);
+        assert!(spawn_refusals() >= s, "same rule for the thread budget");
     }
 }

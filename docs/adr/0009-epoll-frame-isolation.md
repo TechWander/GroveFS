@@ -77,6 +77,6 @@ cargo test --release --lib -- a_frame_guard_costs --ignored --nocapture         
 
 ## 6. 未做（负空间）
 
-- **fd 撞满时能否优雅拒绝**仍未复测。docs.html 那段讲 `LimitNOFILE` 的句子保留着这条未测标注，本份关掉的是「panic 放大成平面故障」那条路，两件事不是一件。
+- **fd 撞满时能否优雅拒绝**仍未复测。docs.html 那段讲 `LimitNOFILE` 的句子保留着这条未测标注，本份关掉的是「panic 放大成平面故障」那条路，两件事不是一件。（此条已于 2026-11-29 由 `docs/adr/0010-fd-ceiling-refusal.md` 闭合：实测形状是「连上后永久静默挂起」而不是崩溃退出，拒绝手法与它的边界立在那一份里。）
 - **循环线程自身没有同构的隔离层**。`guarded` 只包 worker 侧的帧派发；accept / 读帧 / 切帧 / 写队列 flush 仍在循环线程里直接跑，那里抛出的 panic 会让该循环退出（剩下的循环继续服务，落在死循环上的连接停摆）。没做的原因：那不是一个「连接的形状」——循环线程一崩，`EventLoop` 的 fd 表与 wake 对本身就不一致，接住 unwind 后继续跑比退出更难证明；要补的是「循环退出后由谁重开」，那是另一份决策。
 - **本份的论证只覆盖 `epoll.rs` 那几把 `std::sync::Mutex`**。服务端跨连接共享的状态走 `parking_lot`（`src/remote/meta.rs` 顶部；`shard.rs` 的池同理），那里没有中毒语义可谈；而仓库里仍有别处用 `std::sync::Mutex`（`src/bwlimit.rs`、`src/du.rs`、`src/web.rs`、`src/remote/server.rs`、`src/meta/engine.rs`、`src/control_remote.rs`），那些站点本份**没有**逐把审过半程状态。日后若把 `std::sync::Mutex` 引进跨连接的新共享点，§3 那句判据要重新答一遍，不能引用本份当作通行许可。
