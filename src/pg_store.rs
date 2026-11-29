@@ -6202,6 +6202,9 @@ mod pool_tests {
         instance_report, parse_lane_spec, quoted_schema, reap_lane, redact_uri, LaneBounds,
         PG_POOL_IDLE_SECS, PG_READ_POOL_SIZE, PG_WRITE_POOL_SIZE, POOL_LANE_CAP,
     };
+    use crate::control::CONTROL_POOL_SIZE;
+    use crate::meta::{READ_POOL_RETAIN, READ_POOL_SIZE};
+    use crate::remote::meta::shard::SHARD_POOL_MAX;
 
     /// The defaults every measurement in USAGE/docs was taken against must not
     /// have moved: a floor of 8 writers + 4 readers, a 60s window, and — the
@@ -6388,6 +6391,203 @@ mod pool_tests {
         let path = std::env::temp_dir().join("grovefs-no-such-instances.conf");
         let err = instance_report(&format!("file:{}", path.display())).unwrap_err();
         assert!(err.contains("grovefs-no-such-instances.conf"), "{err}");
+    }
+
+    /// The WARM connection counts that this project states in TWO places — one
+    /// Rust constant, one `NAME = number` claim in the documentation — read from
+    /// the code side. `PG_WARM_PER_VIEW` deliberately has no constant of its own:
+    /// it is the SUM the docs promise a single active view costs, so raising a
+    /// floor moves the arithmetic here and the doc claim there, and the gate
+    /// below is what makes the two halves move together.
+    ///
+    /// `SHARD_POOL_MAX` is the entry this ledger exists for. Its value used to be
+    /// held up by a comment plus one measurement, which is not a gate: nothing
+    /// turned red when the pool moved, and nothing turned red when the prose
+    /// drifted off the number it had been written against.
+    fn ledger_truth() -> Vec<(&'static str, usize)> {
+        vec![
+            ("CONTROL_POOL_SIZE", CONTROL_POOL_SIZE),
+            ("SHARD_POOL_MAX", SHARD_POOL_MAX),
+            ("READ_POOL_SIZE", READ_POOL_SIZE),
+            ("READ_POOL_RETAIN", READ_POOL_RETAIN),
+            ("PG_WRITE_POOL_SIZE", PG_WRITE_POOL_SIZE),
+            ("PG_READ_POOL_SIZE", PG_READ_POOL_SIZE),
+            ("PG_WARM_PER_VIEW", PG_WRITE_POOL_SIZE + PG_READ_POOL_SIZE),
+        ]
+    }
+
+    /// The documents that restate those numbers. `docs/adr/0006-view-sharding.md`
+    /// is in the list because the shard pool's share of the budget is argued
+    /// there and nowhere else; the READMEs and the USAGE pair are in it because a
+    /// figure an operator copies out of them is a figure they will deploy.
+    const LEDGER_DOCS: [&str; 7] = [
+        "README.md",
+        "README.en.md",
+        "USAGE.md",
+        "USAGE.en.md",
+        "docs/docs.html",
+        "docs/deploy.html",
+        "docs/adr/0006-view-sharding.md",
+    ];
+
+    /// The number to the right of one `NAME = n`, or `None` when what follows the
+    /// name is not a bare count. Two boundary rules live here and both carry
+    /// weight: digits with something glued AFTER them are not a count (`SHARD_DB_
+    /// TIMEOUT = 2s` is a duration, `= 1.5` a ratio), and a name with something
+    /// glued BEFORE it is not this name (`GROVEFS_PG_WRITE_POOL_SIZE = 8` is an
+    /// environment variable whose tail happens to spell a constant).
+    fn claim_value(rest: &str) -> Option<usize> {
+        let rest = rest.trim_start().strip_prefix('=')?.trim_start();
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        if end == 0 {
+            return None;
+        }
+        let tail = rest[end..].chars().next();
+        if matches!(tail, Some(c) if c.is_ascii_alphanumeric() || c == '.' || c == '_') {
+            return None;
+        }
+        rest[..end].parse().ok()
+    }
+
+    /// Collect `NAME = n` claims for the ledger names out of one document, as
+    /// `(name, value, file:line)`. Scanned line by line so the report can name the
+    /// sentence to edit, and by explicit name list rather than by any-uppercase-
+    /// then-digits pattern because the latter reads `M_CREATE = 1` in an op-code
+    /// table as a pool claim.
+    fn ledger_claims(text: &str, file: &str, names: &[&str]) -> Vec<(String, usize, String)> {
+        let mut found = Vec::new();
+        for (n, line) in text.lines().enumerate() {
+            for name in names {
+                let mut from = 0usize;
+                while let Some(rel) = line[from..].find(name) {
+                    let start = from + rel;
+                    let end = start + name.len();
+                    from = end;
+                    if start > 0 {
+                        let head = line.as_bytes()[start - 1];
+                        if head.is_ascii_alphanumeric() || head == b'_' {
+                            continue;
+                        }
+                    }
+                    if let Some(value) = claim_value(&line[end..]) {
+                        found.push(((*name).to_string(), value, format!("{file}:{}", n + 1)));
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// A doc that contradicts the code, PLUS a ledger name the doc no longer
+    /// mentions. Silence is a failure on purpose: deleting the sentence is the
+    /// cheapest way to pass a check that only ever compares what is written.
+    fn ledger_diff(claims: &[(String, usize, String)], truth: &[(&str, usize)]) -> Vec<String> {
+        let mut out = Vec::new();
+        for (name, value, at) in claims {
+            if let Some((_, want)) = truth.iter().find(|(n, _)| *n == name.as_str()) {
+                if value != want {
+                    out.push(format!("{at}: docs claim {name} = {value}, the code says {want}"));
+                }
+            }
+        }
+        for (name, want) in truth {
+            if !claims.iter().any(|(c, _, _)| c.as_str() == *name) {
+                out.push(format!("{name} is claimed nowhere in the docs (the code says {want})"));
+            }
+        }
+        out
+    }
+
+    /// The gate: every WARM count in the docs IS the constant, checked in both
+    /// directions. The docs are read from the crate root, the same way
+    /// `remote::meta::server_ext::msg_shape_tests` reads its message sources — no
+    /// path configuration, so a worktree checkout gates exactly like the main one.
+    ///
+    /// The first drift it caught was written by the commit that added it: the ADR
+    /// paragraph describing the injected failure QUOTED the injected number, and a
+    /// quotation is indistinguishable from a claim. So prose about a failure names
+    /// the constant and the true value, never the fake figure — and there is no
+    /// exemption syntax here on purpose, because "this number is only a quote" is
+    /// the same hole as "this number is out of date".
+    #[test]
+    fn the_pool_counts_claimed_in_the_docs_match_the_constants() {
+        let truth = ledger_truth();
+        let names: Vec<&str> = truth.iter().map(|(n, _)| *n).collect();
+        let mut claims = Vec::new();
+        for rel in LEDGER_DOCS {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+            let src = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("read {rel} for the pool ledger: {e}"));
+            claims.extend(ledger_claims(&src, rel, &names));
+        }
+        let offenders = ledger_diff(&claims, &truth);
+        assert!(
+            offenders.is_empty(),
+            "the connection-count ledger drifted (edit the docs, or name the \
+             constant you meant to change):\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// A reconciliation that cannot fail is a decoration, so the same diff is fed
+    /// fabricated documents — one clean, four broken in four DIFFERENT ways — and
+    /// must classify every one. Same discipline as `doccheck.sh`, which runs its
+    /// own `--selftest` for §2b and §6 because a gate nobody injects into is a
+    /// gate nobody knows still works.
+    #[test]
+    fn the_pool_ledger_gate_fires_on_every_way_a_doc_could_lie() {
+        let truth = ledger_truth();
+        let names: Vec<&str> = truth.iter().map(|(n, _)| *n).collect();
+        let lines: Vec<String> = truth.iter().map(|(n, v)| format!("{n} = {v}")).collect();
+        let doc = |rows: &[String]| format!("{}\n", rows.join("\n"));
+        let clean = doc(&lines);
+        let check = |text: &str| ledger_diff(&ledger_claims(text, "fixture", &names), &truth);
+
+        // 0. the shape that must stay green, and exactly one claim per name.
+        assert_eq!(ledger_claims(&clean, "fixture", &names).len(), truth.len());
+        assert!(check(&clean).is_empty());
+
+        // 1. a cap raised in the code while the prose keeps the old number.
+        let claimed = format!("SHARD_POOL_MAX = {SHARD_POOL_MAX}");
+        let raised = clean.replace(&claimed, &format!("SHARD_POOL_MAX = {}", SHARD_POOL_MAX + 1));
+        assert_ne!(raised, clean, "the fixture stopped carrying the claim");
+        let off = check(&raised);
+        assert_eq!(off.len(), 1, "{off:?}");
+        let first = &off[0];
+        assert!(first.contains("SHARD_POOL_MAX"), "{first}");
+        assert!(first.contains("fixture:2"), "{first}");
+
+        // 2. the claim deleted instead of corrected.
+        let dropped: Vec<String> = lines
+            .iter()
+            .filter(|l| !l.starts_with("CONTROL_POOL_SIZE = "))
+            .cloned()
+            .collect();
+        let off = check(&doc(&dropped));
+        assert_eq!(off.len(), 1, "{off:?}");
+        let first = &off[0];
+        assert!(first.contains("claimed nowhere"), "{first}");
+
+        // 3. the claim renamed under an env prefix: the boundary rule means it is
+        //    NOT a claim for the constant, so the constant is then unclaimed.
+        let renamed = clean.replace("PG_WARM_PER_VIEW = ", "GROVEFS_PG_WARM_PER_VIEW = ");
+        assert_eq!(check(&renamed).len(), 1, "{:?}", check(&renamed));
+
+        // 4. a duration wearing a count's clothes must not satisfy a claim, so it
+        //    must read as ZERO claims for that name rather than as a wrong number.
+        let mut durations = lines.clone();
+        let i = durations
+            .iter()
+            .position(|l| l.starts_with("SHARD_POOL_MAX = "))
+            .expect("the fixture carries the shard pool");
+        durations[i] = format!("SHARD_POOL_MAX = {SHARD_POOL_MAX}s");
+        let claims = ledger_claims(&doc(&durations), "fixture", &names);
+        assert!(
+            !claims.iter().any(|(n, _, _)| n == "SHARD_POOL_MAX"),
+            "{claims:?}"
+        );
     }
 }
 

@@ -815,9 +815,11 @@ impl MetaRuntime {
 /// has (the engine/placement sweeper and the audit reaper) therefore sleep in
 /// slices and check the flag between them. The HA replicator and the promotion
 /// watchdog sleep on their own intervals and do NOT check it yet — a stop in an
-/// HA deployment leaves those two until the process exits, which is the shape
-/// the partition cases of the HA suite have to settle (the `NETWORK PARTITION`
-/// TODO in `tests/shard_routing.rs`).
+/// HA deployment leaves those two until the process exits, which is what the
+/// partition cases of the HA suite have to settle against — `.build-bin/test_ha.sh`
+/// segment 13, whose black-hole socket is the fixture; the closed record at the
+/// foot of `tests/shard_routing.rs` keeps the reasoning for why a kill seam
+/// cannot stand in for it.
 #[derive(Clone)]
 pub struct ServerStop {
     stopping: Arc<AtomicBool>,

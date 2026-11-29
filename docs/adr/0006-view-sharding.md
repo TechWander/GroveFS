@@ -97,7 +97,7 @@ m1=10.0.0.1:50053+10.0.0.2:50053,m2=10.0.0.3:50053     # m1 是一对 HA 主备
 
 ### 7.1 暖会话池：连接数是部署的形状，不是流量的曲线
 
-一个 `meta-server` 进程在放置表这一侧的连接预算是 **2**（`SHARD_POOL_MAX`），而它服务的挂载数没有上限。
+一个 `meta-server` 进程在放置表这一侧的连接预算是 `SHARD_POOL_MAX = 2`，而它服务的挂载数没有上限。
 机制是两个纯函数（`take_warm` / `put_warm`），所以形状可以在单测里枚举而不是靠墙钟去撞：取用时池里有活会话
 就直接给（`warmHits`），没有就**当场新连**（`coldOpens`）——不是排队等一条，排队会把一次挂载卡顿变成一个
 停住的 meta worker，正是 ADR-0005 要挡在这一条路径上的形状；归还时会话还活着且池未满就留下（至多两条），
@@ -118,6 +118,20 @@ cold=4 hits=28 shed=2`，服务器侧该名的后端数回到两台实例的预�
 枚举：`a_burst_above_the_cap_is_served_then_shed`、`a_reaped_session_is_neither_handed_out_nor_kept`、
 `pool_dial_reports_the_cap_before_any_traffic`。
 
+这条预算不再只靠注释里的一次实测撑着。`pg_store::pool_tests` 里有一条对账闸门，把七枚暖连接
+数从 Rust 常量读出来，再去 README×2 / USAGE×2 / docs.html / deploy.html / 本 ADR 里找它们自
+己的记号：`CONTROL_POOL_SIZE = 4`、`SHARD_POOL_MAX = 2`、`READ_POOL_SIZE = 1`、
+`READ_POOL_RETAIN = 8`、`PG_WRITE_POOL_SIZE = 8`、`PG_READ_POOL_SIZE = 4`，以及一个活跃视图的
+合计 `PG_WARM_PER_VIEW = 12`。数字不符即红，**记号被删掉也即红** —— 删掉一句话是绕过对账最
+便宜的做法，所以「文档没说了」和「文档说错了」同罪。一条自测把四种撒谎形状（改数、删句、把
+记号改名成 env 前缀、给时长穿上计数的衣服 `= 2s`）都喂给闸门，要求全报红；闸门证明了自己拉得
+响，才算一道闸门。
+
+一台 PG `meta-server` 对一台控制库的连接足迹因此可以一行数完：常驻 **1** 条（视图定义 / 密钥 /
+网页账号三家共用同一把池）+ 突发时该池保留至多 `CONTROL_POOL_SIZE = 4` 条 + 分片会话至多
+`SHARD_POOL_MAX = 2` 条（且只在真有挂载抵达时才存在，空闲实例上是 0 条），再加上每个活跃视图
+的 `PG_WARM_PER_VIEW = 12` 条（`PG_WRITE_POOL_SIZE = 8` + `PG_READ_POOL_SIZE = 4`）。服务端
+`max_connections` 默认 100，于是「这台实例还能挂多少视图」的第一个约束是这条算式，而不是内存。
 ## 8. 负空间（这份决策没有解决的）
 
 - ~~**`backend` 指纹记的是进程的数据目录，不是数据库**~~ —— **已由 ADR-0008 收掉（2026-11-28），本条不再是负空间**。原来一个裸 `--meta-store` URI 会被采纳成 `<base>/instances.conf` 托管注册表，而指纹用的就是那个文件路径，所以**同一台 PostgreSQL 在两个 `--meta-dir` 下有两种指纹**；后果落在 §5 那条 Err 上：换过数据目录的实例会拒绝自己留下的行，而 `view move --to-meta` 搬回本节点是早退、不重新盖章，能修好现场的只有「搬到对端再搬回来」。当时的 `TODO(severity=Medium)` 给了两条候选（指纹改记数据库本身；允许被点名的实例在树确实在自己后端时重盖章），并写明「两者都在重新定义什么算换过 `--meta-store`，必须连同 §5 那条拒绝一起决定」——ADR-0008 就是这么做的：两条一起采纳，判据改成**展开后的数据库集合**，旧形状的 `postgres registry <path>` 行按它点名的库是不是本进程的库来放行（前缀本身不是通配符），并在 `M_OPEN` 真正服务到它时当场折成新形状。§5 那条拒绝的文案与语义未变。
@@ -150,3 +164,20 @@ cold=4 hits=28 shed=2`，服务器侧该名的后端数回到两台实例的预�
 `cargo test --release --features treedb --test shard_routing` **14 passed / 0 failed**（22.91s，本机
 PostgreSQL 5432，`take_turn` 起手读到 7/100 槽）。那条超额用例自己的拨盘读数是 `warm=2/2 cold=4 hits=28
 shed=2`，四个数按 §7.1 的说法每次都会变，被断言的只有它前面那三个不变量。
+
+**2026-11-29 追加二（§7.1 那条预算的账目闸门）**：`SHARD_POOL_MAX = 2` 原先只有注释里的一次实测
+撑着，改它不会让任何东西变红。现在它和另外六枚暖连接数一起进了对账——
+`pg_store::pool_tests::the_pool_counts_claimed_in_the_docs_match_the_constants` 把
+`CONTROL_POOL_SIZE = 4`、`SHARD_POOL_MAX = 2`、`READ_POOL_SIZE = 1`、`READ_POOL_RETAIN = 8`、
+`PG_WRITE_POOL_SIZE = 8`、`PG_READ_POOL_SIZE = 4` 与合计 `PG_WARM_PER_VIEW = 12` 从 Rust 常量读出来，
+再去 README×2 / USAGE×2 / docs.html / deploy.html / 本 ADR 里找 `NAME = 数字` 的记号：数字不符即红，
+记号被删掉也即红。两条边界规则（env 前缀粘在名字前面不算记号、数字后粘着单位不算计数）连同
+「改数 / 删句 / 改名 / 给时长穿上计数的衣服」四种撒谎形状由自测
+`the_pool_ledger_gate_fires_on_every_way_a_doc_could_lie` 逐条要求报红——闸门先证明自己拉得响，才算
+一道闸门。真文件上的红也实测过一次，而第一处漂移就是这个提交自己写下的：把注入结果原样复述进
+本节时，那句失败文案里的数字本身就成了一条记号，`SHARD_POOL_MAX` 于是被文档读成 3，闸门当场判红。
+所以复述一条失败只许点名常量与真值，不许带上被注入的那个数——这条规矩是闸门教的，不是写注释的人
+想到的。改写后的形状：把 docs.html 里那枚分片记号的数字抬一位，`--lib` 的账目用例回
+`docs/docs.html:987: docs claim SHARD_POOL_MAX = <抬后的数>, the code says 2`，改回即绿。
+计数随之更新：`cargo test --release --features treedb --lib` 现为 **357 passed / 0 failed**（1.67s，
+比上一轮多两条，都是这一条对账），`--test shard_routing` 仍 **14 passed / 0 failed**（本轮 22.95s）。

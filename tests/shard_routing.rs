@@ -1122,8 +1122,8 @@ fn a_shorter_sweep_shortens_the_window_a_deposed_instance_holds_the_tree() {
     // exactly one home, the `(meta, store)` pair always belongs to a single
     // process, and the instance that ends up not named gives the tree up just
     // the same. TWO calls at a time over six rounds, because every session this
-    // binary opens stays open for its whole life (the TODO at the foot of this
-    // file is what a wider burst costs: the server's `max_connections` —
+    // binary opens stays open for its whole life (the closed record at the foot
+    // of this file is what a wider burst costs: the server's `max_connections` —
     // measured 2026-11-28 at 96 of 100 with eight simultaneous moves — rather
     // than the behaviour under test).
     let mut landed = 0usize;

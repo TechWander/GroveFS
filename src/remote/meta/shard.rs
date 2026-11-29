@@ -56,8 +56,12 @@ const SHARD_DB_TIMEOUT: Duration = Duration::from_secs(2);
 /// claims. Two, not four ([`crate::control::CONTROL_POOL_SIZE`]): the shard path
 /// is a one-row lookup per mount establishment, and its connection count is what
 /// a shared PostgreSQL `max_connections` actually measures. See [`Shard::checkout`]
-/// for the measurement that set this number.
-const SHARD_POOL_MAX: usize = 2;
+/// for the measurement that set this number. `pub(crate)` rather than private so
+/// the pool ledger (`pg_store::pool_tests`) can read the constant against the
+/// number the documentation claims for it: this is one line in a three-pool
+/// budget, and a change that never passes the docs is exactly the drift a single
+/// measurement cannot stop.
+pub(crate) const SHARD_POOL_MAX: usize = 2;
 
 /// What this pool's sessions call themselves on the server.
 ///
@@ -130,7 +134,10 @@ fn put_warm<T>(idle: &mut Vec<T>, item: T, dead: impl Fn(&T) -> bool) -> bool {
 /// connections for role "grove"` — sits one level down in the source chain. A
 /// routing refusal that quotes only the category sends the reader to the server
 /// log for what is a capacity answer, and it makes a connection-pool exhaustion
-/// case impossible to assert on (`tests/shard_routing.rs`, the ceiling TODO).
+/// case impossible to assert on — which is what `tests/pg_conn_limit.rs` asserts
+/// on now (the refusal must carry the server's own capacity sentence), with
+/// `take_turn` in `tests/shard_routing.rs` reading the same `max_connections` off
+/// the server before a case is allowed to start.
 /// Flattened because these strings reach a client as a single-line reply
 /// (`server_ext::msg_shape_tests`).
 fn db_cause(e: &(dyn std::error::Error + 'static)) -> String {
