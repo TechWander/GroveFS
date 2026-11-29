@@ -7072,6 +7072,13 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
             bytes,
             total,
         } => {
+            // `du` reads bytes from exactly two places: a local SQLite home or a
+            // PostgreSQL schema (or, with --meta-server, from a running server via
+            // M_TREE_DUMP). A treedb tree lives in neither of the first two, so
+            // accepting the URI here would make the local fallback answer questions
+            // about bytes that are not the trees the operator named.
+            let store = resolve_store(store);
+            refuse_treedb_store(store.as_deref(), "grovefs du")?;
             let opts = grovefs::du::DuOpts {
                 view,
                 meta: meta.or_else(|| {
@@ -7089,7 +7096,7 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
                         .ok()
                         .filter(|s| !s.is_empty())
                 }),
-                store: resolve_store(store),
+                store,
                 db_path: db_path.or_else(|| Some(base.clone())),
                 data: data.or_else(|| {
                     std::env::var("GROVEFS_DATA_SERVERS")
