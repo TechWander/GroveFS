@@ -96,6 +96,8 @@ The six base PostgreSQL control-plane tables are `api_keys`, `mcp_calls`, `view_
 
 > **Shape 6 fact boundary.** “Multiple meta-servers + treedb + a separate local SQLite control plane on each node” is not a currently supported shape. `--shard-ring` requires every instance to read the same PostgreSQL placement table, so treedb sharding must also provide `--control-plane postgres://…`. treedb changes only where view trees live; it does not relax the control-plane requirement.
 
+> **`grovefs mcp` coverage across the six shapes.** Shapes 1, 2, 3 and 5 can use `grovefs mcp` symmetrically (landing in `FileControlStore`/`PgControlStore`/`TreedbControlStore` respectively). Shapes 4 and 6 split the control plane and the trees across two stores that only `--control-plane` can stitch together, and `grovefs mcp` has no such flag — their governance entrance is the meta-server remote control plane (`--control-server`), not MCP. This is not a "certain tier refuses to start": those two topologies simply have no single store for MCP to bind. Per-shape startup commands, the PG cross-instance union tree read, and the treedb engine-multi-instance vs shard-ring boundary are in `docs/mcp_treedb.md` §6.
+
 #### Shape 1: SQLite single-host / distributed
 
 ![Shape 1: one meta-server keeps per-view SQLite tree files beside the local control-plane files](assets/topology-shape1-sqlite.svg)

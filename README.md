@@ -96,6 +96,8 @@ PG 基础控制面的 6 张表是 `api_keys`、`mcp_calls`、`view_defs`、`web_
 
 > **形态 6 的事实边界。** “多 meta-server + treedb + 各自本地 SQLite 控制面”不是当前支持形状。`--shard-ring` 要求所有实例读取同一张 PostgreSQL 放置表，因此 treedb 分片也必须额外提供 `--control-plane postgres://…`；treedb 只改变视图树落点，不改变控制面约束。
 
+> **`grovefs mcp` 对六形态的覆盖。** 形态 1、2、3、5 可对称用 `grovefs mcp`（分别落进 `FileControlStore`/`PgControlStore`/`TreedbControlStore`）；形态 4、6 的控制面与树分处两套存储、需 `--control-plane` 才能拼齐，而 `grovefs mcp` 没有该旗标，其治理入口是 meta-server 的远程控制面（`--control-server`），不是 MCP——这不是「某档拒启」，而是那两种拓扑没有一份单一 store 供 MCP 去接。逐形态启动式、PG 跨实例并集读树与 treedb 引擎多实例 vs 分片环的边界见 `docs/mcp_treedb.md` §6。
+
 #### 形态 1：SQLite 单机/分布式
 
 ![形态 1：一个 meta-server 将视图 SQLite 文件与本地控制面文件并列存放](assets/topology-shape1-sqlite.svg)
