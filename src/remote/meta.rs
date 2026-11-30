@@ -183,7 +183,7 @@ const E_EPOCH: i32 = 10;
 // (the mount fails with the server's sentence), which is the documented
 // upgrade requirement for a sharded deployment rather than a silent
 // misroute.
-const E_SHARD: i32 = 11;
+pub const E_SHARD: i32 = 11;
 /// How many redirects one `M_OPEN` may follow before the client gives up. Three
 /// is one more than a correct ring ever needs (entry → home, plus a hop for an
 /// operator mid-`view move`): it bounds a ring whose rows disagree, and the

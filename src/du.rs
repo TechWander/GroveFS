@@ -313,18 +313,54 @@ fn gather_via_meta(
     proto::put_u32(&mut body, 0);
     proto::put_key(&mut body, api_key);
     proto::send_request(&mut writer, 16, &body)?; // M_OPEN=16
-    let (status, _, _) = proto::recv_response(&mut reader)?;
+    let (status, _, reason) = proto::recv_response(&mut reader)?;
     if status != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("meta-server rejected open: status {status}"),
-        ));
+        // `E_SHARD` carries the home address in the body (one mechanism, many
+        // consumers of `M_OPEN`): the mount and the invalidation stream FOLLOW
+        // it, an audit verb refuses and POINTS — which store gets measured
+        // stays the operator's decision, not a client-side redirect
+        // (ADR-0012 §4).
+        if status == crate::remote::meta::E_SHARD && !reason.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "view '{view}' is served by meta-server at {} — point \
+                     --meta-server there",
+                    String::from_utf8_lossy(&reason).trim()
+                ),
+            ));
+        }
+        // Any other refusal carries the server's own words; forwarding them
+        // beats a bare errno (the same rule the mount's subscription refusal
+        // follows).
+        let why = if reason.is_empty() {
+            format!("meta-server rejected open: status {status}")
+        } else {
+            format!(
+                "meta-server rejected open: {}",
+                String::from_utf8_lossy(&reason).trim()
+            )
+        };
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
     }
 
     // M_TREE_DUMP: empty body
     proto::send_request(&mut writer, 38, &[])?; // M_TREE_DUMP=38
     let (status, _, data) = proto::recv_response(&mut reader)?;
     if status != 0 {
+        // A tree moved to another instance mid-connection answers `E_SHARD` at
+        // the per-op placement gate too (ADR-0006 §6); same handling as the
+        // `M_OPEN` branch above — point at the home, never follow it.
+        if status == crate::remote::meta::E_SHARD && !data.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "view '{view}' moved to meta-server at {} — point \
+                     --meta-server there",
+                    String::from_utf8_lossy(&data).trim()
+                ),
+            ));
+        }
         return Err(io::Error::other(format!(
             "M_TREE_DUMP failed: status {status}"
         )));
