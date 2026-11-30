@@ -17,10 +17,10 @@
 
 > **A genuinely isolated filesystem for AI agents and multi-tenant applications, mounted like a local directory.**
 
-GroveFS is a user-view distributed filesystem. File bytes live in a central store, while each user or agent mounts an independent directory tree through its own API key. Existing applications keep using familiar POSIX calls, so there is no application rewrite and no dependency on NFS. Metadata can live in embedded SQLite, PostgreSQL, or the experimental treedb backend, and the same binary scales from a single development machine to a multi-node deployment.
+GroveFS is a user-view distributed filesystem. File bytes are managed by data-servers, while each user or agent mounts an independent directory tree through its own API key. Existing applications keep using familiar POSIX calls, so there is no application rewrite and no dependency on NFS. Metadata can live in embedded SQLite, PostgreSQL, or the experimental treedb backend, and the same binary scales from a single development machine to a multi-node deployment.
 
 ```text
-$ grovefs mount --view team -m /mnt/team --manager 10.0.0.5:50055 \
+$ grovefs mount --view team --mountpoint /mnt/team --manager 10.0.0.5:50055 \
     --deployment prod --roster-key-file /etc/grovefs/roster.key
 $ ls /mnt/team
 docs  datasets  workspace
@@ -28,7 +28,7 @@ $ cat /mnt/team/docs/readme.txt
 hello from GroveFS
 ```
 
-<!-- Release asset: replace this first-screen placeholder with a real assets/grovefs-demo.gif recording (mount → ls → cat) once it is available. The terminal flow above is runnable today and avoids a broken image link. -->
+<!-- Release asset pending: assets/grovefs-demo.gif. Once available, show a real mount → ls → cat recording here. The terminal flow above is runnable today and avoids a broken image link. -->
 
 ## Why GroveFS
 
@@ -36,7 +36,7 @@ hello from GroveFS
 - **User-view isolation**: every base view is an independent directory tree, and API keys can be bound to a view, read-only mode, owner, note, and TTL.
 - **Transparent FUSE mounting**: shells, Python programs, build tools, and agent runtimes keep using POSIX operations such as `open`, `read`, `rename`, and `flock`.
 - **One dataset, many shapes**: derived views provide read-only lenses, aliases hide storage names, forks share bytes while owning their structure, and per-mount layouts reshape what each client sees.
-- **Operational building blocks**: a built-in five-page web console, audit logs, cross-client invalidation, distributed locks, SQLite primary/standby HA, multi-meta-server sharding, and elastic PostgreSQL pools.
+- **Operational building blocks**: a standalone web console, audit logs, cross-client invalidation, distributed locks, SQLite primary/standby HA, multi-meta-server sharding, and elastic PostgreSQL pools.
 - **Agent-native governance**: MCP exposes 10 view-management tools over stdio JSON-RPC, letting agents manage views without touching the database.
 
 ## Where it fits
@@ -46,17 +46,88 @@ hello from GroveFS
 - **Personal cloud and self-hosted storage**: mount existing devices through FUSE and manage keys, grants, and audit trails in the web console.
 - **A drop-in backend for existing tools**: let backup, indexing, analytics, and build scripts keep using standard file APIs.
 
+## Architecture at a glance
+
+### Process boundaries and example ports
+
+The ports below are **example ports** used consistently in this README. They are explicitly configured in the commands and are not immutable protocol constants.
+
+| Process | Core responsibility | On the file IO path | Example port |
+| --- | --- | --- | --- |
+| `manager` | Declare deployment topology, accept node registrations, issue signed rosters | No; mount bootstrap only | `50055` |
+| `meta-server` | Authoritative directory trees, inodes, locks, view definitions, keys, audit | Yes; metadata RPC | Mount plane `50110`; optional control plane `50111` |
+| `data-server` | File bytes, object chunks, stripe members | Yes; data RPC | `50100` |
+| `mount` | FUSE client; resolves a roster and connects directly to meta/data | Yes; client process | No listening port |
+| `web` | Standalone HTTP console; forwards governance requests to the meta-server control plane | No | `8787` |
+| PostgreSQL | Optional metadata and control-plane backend | Not applicable | `5432` |
+
+A roster is a manager-signed deployment membership document containing meta/data addresses, an epoch, and an expiry; clients use the roster key to verify it.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant App as Application / POSIX
+  participant FUSE as mount / FUSE
+  participant Mgr as manager
+  participant Meta as meta-server
+  participant Data as data-server
+
+  App->>FUSE: Start a mount
+  FUSE->>Mgr: Request roster for deployment
+  Mgr-->>FUSE: Signed roster (meta/data addresses, epoch, expiry)
+  FUSE->>FUSE: Verify signature and resolve meta/data addresses
+  FUSE->>Meta: M_OPEN(view, credentials)
+  Meta-->>FUSE: ready, or E_SHARD + actual home
+  FUSE->>Data: OP_OPEN / data admission
+  Data-->>FUSE: ready
+  FUSE-->>App: Mount ready
+  App->>FUSE: Standard POSIX file IO
+  FUSE->>Meta: Metadata RPC
+  FUSE->>Data: Data RPC
+```
+
+Key point: manager participates only in mount bootstrap and never proxies file reads or writes. A manager restart or outage does not interrupt an established mount, but new mounts fail closed.
+
+<!-- Release asset pending: assets/mount-bootstrap.svg. Once available, replace the Mermaid diagram with a static SVG. The current diagram renders directly. -->
+
+### Single-host development topology
+
+The single-host tier still runs four independent processes: manager handles mount bootstrap only, meta-server owns authoritative metadata, data-server owns bytes, and mount presents the directory tree to applications through FUSE.
+
+<!-- Release asset pending: assets/topology-single-host.svg. Once available, replace the Mermaid diagram with a static SVG. The current diagram renders directly. -->
+
+```mermaid
+flowchart LR
+  App["POSIX applications"]
+
+  subgraph Host["One Linux host"]
+    Mgr["manager<br/>:50055"]
+    Mount["mount<br/>FUSE client"]
+    Meta["meta-server<br/>:50110"]
+    Data["data-server<br/>:50100"]
+    Sqlite[("SQLite<br/>one DB per view")]
+    Blocks[("block objects")]
+  end
+
+  App <-->|"FUSE"| Mount
+  Mgr -. "signed roster" .-> Mount
+  Mount <-->|"Metadata RPC"| Meta
+  Mount <-->|"Data RPC"| Data
+  Meta --- Sqlite
+  Data --- Blocks
+```
+
 ## Quick start in 5 minutes
 
 ### Requirements
 
 - Linux with working FUSE: `/dev/fuse` must exist, and non-root users normally need `fusermount` or `fusermount3`.
 - A stable Rust toolchain. SQLite is bundled, so no database or `libfuse` development package is required.
-- Three free ports: manager `50055`, meta-server `50053`, and data-server `50100`.
+- Three free ports: manager `50055`, meta-server mount plane `50110`, and data-server `50100`.
 
 > The [Releases](https://github.com/TechWander/GroveFS/releases) page does not provide prebuilt binaries yet, so the steps below build from source. Gitee users can replace the clone URL with `https://gitee.com/techwanderer/grovefs.git`.
 
-### Build, start, mount, and verify
+### Step 1: build and set paths
 
 ```bash
 git clone https://github.com/TechWander/GroveFS.git
@@ -67,18 +138,53 @@ Y="$PWD/target/release/grovefs"
 BASE="$HOME/.grovefs-demo"
 MNT="$HOME/grovefs-demo"
 mkdir -p "$BASE" "$MNT"
+```
 
-# 1) manager: declare the topology; the first serve creates join.key and roster.key
+Expected: the build ends with ``Finished `release` profile [optimized] target(s)``; `$Y` points to the executable, and `$BASE` and `$MNT` exist.
+
+### Step 2: create the view explicitly and start manager
+
+Mounting never creates a view automatically. Create the base view first, then declare the topology and start manager. The first `manager serve` creates `join.key` and `roster.key`.
+
+```bash
+$Y view --meta-dir "$BASE" create --view alice
+
 $Y --home "$BASE" manager define \
-  --meta 127.0.0.1:50053 --data 127.0.0.1:50100
+  --meta 127.0.0.1:50110 --data 127.0.0.1:50100
+
 $Y --home "$BASE" manager serve --listen 127.0.0.1:50055 \
   >"$BASE/manager.log" 2>&1 &
 MGR=$!
-sleep 1
 
-# 2) start the metadata and data services, then register them with manager
-$Y meta-server --meta-dir "$BASE" --listen 127.0.0.1:50053 \
-  --advertise-addr 127.0.0.1:50053 --register-with 127.0.0.1:50055 \
+# Wait until manager has generated its keys and started listening
+for _ in $(seq 1 50); do
+  [ -f "$BASE/manager/join.key" ] && grep -q 'manager listening' "$BASE/manager.log" && break
+  sleep 0.1
+done
+grep 'manager listening' "$BASE/manager.log"
+```
+
+Expected output:
+
+```text
++ created BASE view 'alice' at .../meta/alice/alice.db
++ deployment 'default' declared in .../manager/deployments.json
+```
+
+`manager.log` should contain:
+
+```text
+manager listening on 127.0.0.1:50055 (host-readable state .../manager/deployments.json)
+manager: deployment 'default' (epoch 1) — meta [127.0.0.1:50110] data [127.0.0.1:50100]
+```
+
+### Step 3: start meta-server and data-server
+
+Both services register with manager through `--register-with`. Each `--advertise-addr` must exactly match the address declared by `manager define`.
+
+```bash
+$Y meta-server --meta-dir "$BASE" --listen 127.0.0.1:50110 \
+  --advertise-addr 127.0.0.1:50110 --register-with 127.0.0.1:50055 \
   --join-key-file "$BASE/manager/join.key" >"$BASE/meta.log" 2>&1 &
 META=$!
 
@@ -87,59 +193,98 @@ $Y data-server --data-dir "$BASE" --listen 127.0.0.1:50100 \
   --register-with 127.0.0.1:50055 --join-key-file "$BASE/manager/join.key" \
   >"$BASE/data.log" 2>&1 &
 DATA=$!
-sleep 1
+```
 
-# 3) create the view explicitly, then mount it; mount detaches by default
-$Y view --meta-dir "$BASE" create --view alice
+`meta.log` and `data.log` should contain:
+
+```text
+meta-server listening on 127.0.0.1:50110 (base ..., role Primary)
+meta-server: metadata backend sqlite — one db file per view under <base>/meta/
+data-server listening on 127.0.0.1:50100 (host ..., 1 data root, ...)
+```
+
+### Step 4: verify registration
+
+```bash
+sleep 2
+$Y manager status --server 127.0.0.1:50055 \
+  --join-key-file "$BASE/manager/join.key"
+```
+
+Expected: the JSON shows `"registered": true` for both the meta and data nodes in the `default` deployment. If either is `false`, check the service logs, `--advertise-addr`, and `--deployment` against the declaration.
+
+### Step 5: mount and verify with POSIX commands
+
+```bash
 $Y mount --view alice --mountpoint "$MNT" \
-  --manager 127.0.0.1:50055 \
+  --manager 127.0.0.1:50055 --deployment default \
   --roster-key-file "$BASE/manager/roster.key"
 
-# 4) verify with standard POSIX tools
 printf 'hello from GroveFS\n' > "$MNT/hello.txt"
 ls "$MNT"
 cat "$MNT/hello.txt"
 mv "$MNT/hello.txt" "$MNT/renamed.txt"
 cat "$MNT/renamed.txt"
-
-# 5) unmount and stop the demo services
-$Y umount -m "$MNT"
-kill "$META" "$DATA" "$MGR" 2>/dev/null || true
 ```
 
-The final commands print:
+Expected output:
 
 ```text
++ manager 127.0.0.1:50055: deployment 'default' epoch 1 resolved meta [127.0.0.1:50110] data [127.0.0.1:50100] (signature verified, valid for 300s more)
++ mounted view 'alice' at .../grovefs-demo
 hello.txt
 hello from GroveFS
 hello from GroveFS
+```
+
+### Step 6: unmount and stop the demo services
+
+```bash
+$Y umount --mountpoint "$MNT"
+kill "$META" "$DATA" "$MGR" 2>/dev/null || true
 ```
 
 This is an unauthenticated loopback demo. Before exposing the services, enable a server-side token or API key and restrict both the console and data plane to trusted networks.
 
 ## Feature map
 
-| Capability | What it does |
+| Capability | Description |
 | --- | --- |
 | FUSE mounts | Resolve meta-server and data-server from a manager-signed roster, then use ordinary POSIX file APIs. |
-| Four view types | base is a writable physical tree, derived is a read-only lens, alias is a writable public name, and fork is a byte-sharing tree with writable structure and read-only content. |
-| Key management | Mint, list, read, rotate, and revoke keys with view binding, read-only switching, owner, note, and TTL. |
-| Audit logs | Record key, MCP, and remote-governance calls, with configurable retention and purging. |
-| Web console | Five pages: overview, views, keys, accounts and grants, and audit. |
-| Remote governance | Use `meta-server --control-listen` and an admin key to operate a remote deployment without database credentials. |
+| Four view types | `base` is a writable physical tree; `derived` is a read-only lens; `alias` is a writable public name; `fork` is a byte-sharing tree with writable structure and read-only content. |
+| Keys and grants | Mint, list, read, rotate, and revoke keys with view binding, read-only mode, owner, note, TTL, and web-account delegation to base views. |
+| Audit and observability | Record key, MCP, and remote-governance calls; support retention policies, call audits, capacity reports, and view-state inspection. |
+| Web console | A standalone `grovefs web` process with five pages: overview, views, keys, accounts and grants, and audit. |
+| Remote governance | `meta-server --control-listen` exposes the management plane; operators use an admin key without database credentials. |
 | Multiple backends | SQLite needs no external database, PostgreSQL uses one schema per view, and treedb is an experimental standalone engine backend. |
-| High availability | SQLite supports primary/standby, sync or async replication, and witness arbitration; PostgreSQL HA is delegated to PostgreSQL itself. |
-| Sharding and scale | Multiple meta-servers shard views through a placement table; multiple data-servers stripe bytes in 16 MiB chunks by default, with `mount --stripe-bytes` for new objects; PG pools support warm floors, burst growth, and idle reaping. |
+| High availability | SQLite supports primary/standby, sync or async replication, and witness arbitration; PostgreSQL handles metadata HA, backups, and PITR, while data-server bytes still need independent backups. |
+| Sharding and striping | Multiple meta-servers shard views through a shared control plane and placement table; multiple data-servers stripe bytes in 16 MiB chunks by default. These are orthogonal dimensions. |
+| Elastic pools | PostgreSQL per-view read/write pools support warm floors, burst ceilings, and idle reaping; idle view engines can be evicted automatically. |
 | Data tooling | Zero-copy import, `du` capacity reports, offline GC, `refs rebuild`, `view stats`, `view export`/`import`, directory pagination, and READDIRPLUS. |
 | Consistency and locks | Cross-client invalidation and `flock`/`fcntl` advisory locks by default; use `mount --no-cache` for zero TTL and page-cache bypass. |
-| CLI | `manager`, `meta-server`, `data-server`, `mount`, `umount`, `view`, `apikey`, `web`, `mcp`, `import`, `gc`, `du`, `refs`, and more. |
-| MCP | Expose 10 view-governance tools over stdio; the control plane only, with no filesystem mount. |
+| CLI and MCP | The CLI covers services, mounts, views, keys, audit, and data tools; MCP exposes 10 control-plane tools over stdio without mounting a filesystem. |
 
 ## Deployment guide
 
-All three deployment tiers share the same client protocol and mount command. The differences are in server topology and metadata backend.
+All three deployment tiers share the same client protocol and mount command. The differences are in server topology, metadata backend, and operational model.
 
-### Single-machine development
+### Deployment tier comparison
+
+| Dimension | Single-host development | Distributed SQLite | PostgreSQL production |
+| --- | --- | --- | --- |
+| Typical topology | Four processes on one host | manager + one meta-server + multiple data-servers + multiple clients | manager + multiple meta-server shards + multiple data-server stripe members + PostgreSQL |
+| Metadata backend | Embedded SQLite; one DB file per view | Embedded SQLite; one DB file per view | One schema per view; control plane in `grovefs_control` |
+| Control plane | Local meta-server files | Local meta-server files; optional `--control-listen` for remote governance | Shared PostgreSQL control plane |
+| Example ports | `50055` / `50110` / `50100`; optional control plane `50111` and web `8787` | `50055` / `50110` / `50100`; optional control plane `50111` and web `8787` | `50055` / `50110` / `50100`; PostgreSQL `5432`; optional control plane `50111` and web `8787` |
+| HA | None; for development and testing | GroveFS-native primary/standby, `--sync-repl`, `--witness` | PostgreSQL streaming replication, backups, and PITR |
+| Multi-meta-server sharding | Not applicable | Not supported by default; requires an additional shared PostgreSQL control plane | `--shard-ring` / `--shard-id`; orthogonal to HA |
+| Multi-data-server striping | Optional; multiple processes on one host | Supported; members must be stable and unique | Supported; members must be stable and unique |
+| Best fit | Single-host development, feature validation, CI | Small internal networks, team sharing, simple operations | Production multi-tenancy, centralized governance, sharding, and database-grade HA |
+| Operational cost | Lowest | Moderate | Highest |
+
+> **Distributed SQLite does not mean sharing one SQLite file across machines.** By default, one meta-server still owns the authoritative tree and multiple clients mount it remotely; multiple data-servers only stripe bytes. Use PostgreSQL as the shared control plane when multiple meta-servers must shard views.
+
+### Single-host development
 
 The quick start above is the shortest path: four processes on one host, loopback addresses, and embedded SQLite with no external database. See the [User Guide](USAGE.en.md) or [docs/deploy.html#s11](docs/deploy.html#s11) for the full walkthrough.
 
@@ -152,43 +297,249 @@ docker build -t grovefs:local .
 docker run grovefs:local --help
 ```
 
-The image runs as a non-root user by default. FUSE inside a container still requires `/dev/fuse` from the host and the relevant device permissions; for production, use one of the deployment topologies below.
+Expected: `--help` lists subcommands such as `mount`, `manager`, `meta-server`, `data-server`, `view`, and `web`. The image runs as a non-root user by default; FUSE inside a container still requires `/dev/fuse` from the host and the relevant device permissions.
 
-### Distributed SQLite
+### Distributed production topology
+
+The diagram below uses the PostgreSQL production tier: manager issues rosters centrally; two meta-servers serve different view shards; two data-servers form the stripe member set; clients connect directly to meta/data after receiving a roster.
+
+<!-- Release asset pending: assets/topology-distributed.svg. Once available, replace the Mermaid diagram with a static SVG. The current diagram renders directly. -->
+
+```mermaid
+flowchart LR
+  subgraph Clients["Clients"]
+    C1["mount · FUSE"]
+    C2["mount · FUSE"]
+  end
+
+  subgraph Bootstrap["Central bootstrap"]
+    M["manager<br/>:50055<br/>signed roster"]
+  end
+
+  subgraph Metadata["Metadata shards"]
+    M1["meta-server m1<br/>:50110 / :50111"]
+    M2["meta-server m2<br/>:50110 / :50111"]
+  end
+
+  subgraph Data["Data stripe"]
+    D1["data-server 0<br/>:50100"]
+    D2["data-server 1<br/>:50100"]
+  end
+
+  PG[("PostgreSQL<br/>grovefs_control<br/>+ per-view schemas")]
+
+  C1 -. "1. Fetch signed roster" .-> M
+  C2 -. "1. Fetch signed roster" .-> M
+  M -. "meta/data addresses" .-> C1
+  M -. "meta/data addresses" .-> C2
+
+  C1 -->|"2. Metadata RPC"| M1
+  C2 -->|"2. Metadata RPC"| M2
+  C1 -->|"3. Data RPC / stripe"| D1
+  C1 -->|"3. Data RPC / stripe"| D2
+  C2 -->|"3. Data RPC / stripe"| D1
+  C2 -->|"3. Data RPC / stripe"| D2
+
+  M1 <-->|"Shared control plane / placement"| PG
+  M2 <-->|"Shared control plane / placement"| PG
+```
+
+Sharding and high availability solve different problems: sharding lets different meta-servers serve different views; HA fails one view over between primary and standby. They can be combined, but neither replaces the other.
+
+### Distributed SQLite command example
+
+Example nodes:
+
+- `node0` `10.0.0.4`: manager.
+- `node1` `10.0.0.5`: meta-server + data-server `member-id 0`.
+- `node2` `10.0.0.8`: second data-server `member-id 1` for striping.
+- `node3` / `node4`: clients.
+
+All storage nodes and clients should receive the same `GROVEFS_TOKEN` through a permission-`600` `/etc/grovefs/cluster.env` file or systemd `EnvironmentFile`. The examples omit `--token` so credentials do not appear in argv. Before running the following commands manually in a shell, run `set -a; . /etc/grovefs/cluster.env; set +a`; systemd performs this injection automatically.
+
+Environment-file contents:
+
+```dotenv
+GROVEFS_TOKEN=replace-with-a-long-random-value
+```
+
+The service commands below use the foreground `ExecStart` form. For a manual walkthrough, run each service command in its own terminal; in production, supervise them with systemd.
+
+#### node0: declare the topology and start manager
 
 ```bash
 grovefs --home /srv/mgr manager define --name prod \
-  --meta 10.0.0.5:50110 --data 10.0.0.5:50100
+  --meta 10.0.0.5:50110 \
+  --data 10.0.0.5:50100,10.0.0.8:50100
+
 grovefs --home /srv/mgr manager serve --listen 0.0.0.0:50055
+```
+
+Expected key output:
+
+```text
++ deployment 'prod' declared in .../manager/deployments.json
+manager listening on 0.0.0.0:50055 (host-readable state .../manager/deployments.json)
+```
+
+After the first start, securely copy `manager/join.key` to every storage node and `manager/roster.key` to every client. Clients never need the join key.
+
+#### node1: create the view and start meta/data services
+
+```bash
 grovefs view --meta-dir /data/cluster create --view team
+
 grovefs meta-server --meta-dir /data/cluster --listen 0.0.0.0:50110 \
-  --advertise-addr 10.0.0.5:50110 --register-with 10.0.0.5:50055 \
-  --join-key-file /srv/mgr/manager/join.key --deployment prod
+  --advertise-addr 10.0.0.5:50110 --register-with 10.0.0.4:50055 \
+  --join-key-file /etc/grovefs/join.key --deployment prod
+
 grovefs data-server --data-dir /data/cluster --listen 0.0.0.0:50100 \
-  --advertise-addr 10.0.0.5:50100 --register-with 10.0.0.5:50055 \
-  --join-key-file /srv/mgr/manager/join.key --deployment prod
+  --advertise-addr 10.0.0.5:50100 --member-id 0 \
+  --register-with 10.0.0.4:50055 --join-key-file /etc/grovefs/join.key \
+  --deployment prod
 ```
 
-For production, also configure a token or API key, systemd units, and primary/standby HA. See [Distributed SQLite deployment](docs/deploy.html#s12).
+Expected key output:
 
-### PostgreSQL production
+```text
++ created BASE view 'team' at .../meta/team/team.db
+meta-server listening on 0.0.0.0:50110 (base /data/cluster, role Primary)
+meta-server: metadata backend sqlite — one db file per view under <base>/meta/
+data-server listening on 0.0.0.0:50100 (host ..., 1 data root, /data/cluster)
+```
+
+#### node2: start the second stripe member
 
 ```bash
-grovefs --home /srv/mgr manager define --name prod \
-  --meta 10.0.0.5:50110 --data 10.0.0.5:50100
-grovefs --home /srv/mgr manager serve --listen 0.0.0.0:50055
-grovefs view --meta-store postgres://grove:CHANGE_ME@10.0.0.9:5432/grovefs \
-  create --view team
-grovefs meta-server --meta-store postgres://grove:CHANGE_ME@10.0.0.9:5432/grovefs \
-  --listen 0.0.0.0:50110 --advertise-addr 10.0.0.5:50110 \
-  --register-with 10.0.0.5:50055 --join-key-file /srv/mgr/manager/join.key \
+grovefs data-server --data-dir /data/cluster-b --listen 0.0.0.0:50100 \
+  --advertise-addr 10.0.0.8:50100 --member-id 1 \
+  --register-with 10.0.0.4:50055 --join-key-file /etc/grovefs/join.key \
   --deployment prod
-grovefs data-server --data-dir /data/cluster --listen 0.0.0.0:50100 \
-  --advertise-addr 10.0.0.5:50100 --register-with 10.0.0.5:50055 \
-  --join-key-file /srv/mgr/manager/join.key --deployment prod
 ```
 
-In PostgreSQL mode, view names are limited to 25 bytes. GroveFS-native `--role`/`--peer`/`--witness` options are mutually exclusive with the PG backend; high availability, backups, and PITR belong to PostgreSQL. See [PostgreSQL deployment](docs/deploy.html#s13).
+Each `member-id` must be unique and stable across the cluster; clients place stripe chunks by identity rather than address order.
+
+#### Verify registration and mount
+
+```bash
+# On node0 (manager), verify registration
+grovefs manager status --server 10.0.0.4:50055 \
+  --join-key-file /srv/mgr/manager/join.key
+
+# On node3/node4 (clients), mount the view
+grovefs mount --view team --mountpoint /mnt/team \
+  --manager 10.0.0.4:50055 --deployment prod \
+  --roster-key-file /etc/grovefs/roster.key
+```
+
+`manager status` should show all three nodes registered (JSON excerpt):
+
+```json
+{
+  "deployments": [
+    {
+      "name": "prod",
+      "data": [
+        { "addr": "10.0.0.5:50100", "member_id": 0, "registered": true },
+        { "addr": "10.0.0.8:50100", "member_id": 1, "registered": true }
+      ],
+      "meta": [
+        { "addr": "10.0.0.5:50110", "registered": true }
+      ]
+    }
+  ],
+  "epoch": 1
+}
+```
+
+Successful mount marker:
+
+```text
++ manager 10.0.0.4:50055: deployment 'prod' epoch 1 resolved meta [10.0.0.5:50110] data [10.0.0.5:50100,10.0.0.8:50100] (signature verified, valid for 300s more)
++ mounted view 'team' at /mnt/team
+```
+
+> A roster carries the **declared set**, not a healthy subset. When using striping, list every data-server in `manager define --data`. If any declared member is down, the mount fails instead of silently skipping it.
+
+### PostgreSQL production command example
+
+The PostgreSQL tier changes only where metadata and the control plane live: one schema per view, with the control plane in `grovefs_control`. The data-server byte path and client mount command stay the same as in the SQLite tier.
+
+#### db1: create the role and database
+
+```bash
+sudo -u postgres psql -c "CREATE ROLE grove LOGIN PASSWORD 'CHANGE_ME';"
+sudo -u postgres createdb -O grove grovefs
+sudo -u postgres psql -d grovefs \
+  -c "GRANT CREATE,CONNECT ON DATABASE grovefs TO grove;"
+```
+
+Replace `CHANGE_ME` with a strong password; URL-encode it if it contains URL-reserved characters. GroveFS needs only `CREATE` and `CONNECT`, not superuser, and does not require pre-created business tables.
+
+#### node1: provide the backend and credentials through environment variables
+
+Create `/etc/grovefs/meta.env` with permission `600`:
+
+```dotenv
+GROVEFS_META_STORE=postgres://grove:CHANGE_ME@10.0.0.9:5432/grovefs
+GROVEFS_TOKEN=replace-with-a-long-random-value
+```
+
+Load the environment file in the current shell and create the view:
+
+```bash
+set -a
+. /etc/grovefs/meta.env
+set +a
+grovefs view create --view team
+```
+
+Then start the services in separate terminals or through systemd:
+
+```bash
+grovefs meta-server --listen 0.0.0.0:50110 \
+  --advertise-addr 10.0.0.5:50110 --register-with 10.0.0.4:50055 \
+  --join-key-file /etc/grovefs/join.key --deployment prod
+
+grovefs data-server --data-dir /data/cluster --listen 0.0.0.0:50100 \
+  --advertise-addr 10.0.0.5:50100 --member-id 0 \
+  --register-with 10.0.0.4:50055 --join-key-file /etc/grovefs/join.key \
+  --deployment prod
+```
+
+Expected key output:
+
+```text
++ created BASE view 'team' (schema grovefs_v_<hex>) on instance 'pg1'
+meta-server listening on 0.0.0.0:50110 (base ..., role Primary)
+meta-server: metadata backend postgres — one schema per view in PostgreSQL; <base> holds no trees
+```
+
+Clients still use the same mount command:
+
+```bash
+grovefs mount --view team --mountpoint /mnt/team \
+  --manager 10.0.0.4:50055 --deployment prod \
+  --roster-key-file /etc/grovefs/roster.key
+```
+
+Notes:
+
+- In PostgreSQL mode, view names are limited to 25 bytes.
+- PostgreSQL backups cover metadata and the control plane; data-server `blocks/` bytes still need separate backup and recovery.
+- GroveFS-native `--role` / `--peer` / `--witness` options are mutually exclusive with the PostgreSQL backend; HA, backups, and PITR belong to PostgreSQL.
+- Multi-meta-server sharding uses a shared PostgreSQL control plane plus `--shard-ring` and `--shard-id`; clients need no sharding flags. See [docs/deploy.html#s15](docs/deploy.html#s15) for the full example.
+- Never put connection strings or tokens in command lines or commit them to the repository; use restricted environment files or a secret manager.
+
+### Production checklist
+
+- Run the same GroveFS binary version on every node.
+- Make every `manager define` address exactly match the corresponding node's `--advertise-addr`.
+- List the complete stripe member set in `--data`, with a unique and stable `member-id` for each member.
+- Distribute `join.key` only to storage nodes and `roster.key` only to clients; protect both with `0600` or stricter permissions.
+- Enable a token or API key; expose the management and data planes only to trusted networks.
+- Supervise services with systemd, `Restart=on-failure`, and a reasonable `LimitNOFILE`.
+- For SQLite HA, configure third-party arbitration with `--witness`; when using multiple witnesses, choose an odd count so a stable majority is possible. For PostgreSQL HA, use the database's own replication and recovery mechanisms.
 
 ## Usage examples
 
@@ -206,10 +557,10 @@ grovefs mount --view team --mountpoint /mnt/team-ro \
   --roster-key-file /etc/grovefs/roster.key --ro
 
 # Unmount
-grovefs umount -m /mnt/team
+grovefs umount --mountpoint /mnt/team
 ```
 
-The manager participates only during mount bootstrap and is not on the data IO path, so a manager outage does not disturb an established mount.
+Manager participates only during mount bootstrap and is not on the data IO path, so a manager outage does not disturb an established mount.
 
 ### Use ordinary file commands
 
@@ -247,11 +598,21 @@ When the servers enable `--require-api-key`, clients pass `<id>:<secret>` throug
 
 ### Start the web console
 
-Configure `--control-listen` on `meta-server`, then start the standalone HTTP gateway:
+Configure the control-plane listener on `meta-server`, then start the standalone HTTP gateway. The control plane uses `50111`, not the mount plane on `50110`.
 
 ```bash
-grovefs web --control-server 127.0.0.1:50054 \
+# Append to the meta-server command:
+#   --control-listen 127.0.0.1:50111
+
+grovefs web --control-server 127.0.0.1:50111 \
   --api-key-file /etc/grovefs/web-admin.key --listen 127.0.0.1:8787
+```
+
+Expected:
+
+```text
+grovefs web: management console on http://127.0.0.1:8787/
+  control plane : 127.0.0.1:50111 (backend sqlite)
 ```
 
 The default bind is loopback-only. For remote access, use an SSH tunnel or a TLS-enabled reverse proxy; do not expose the plaintext HTTP console directly to the internet.
@@ -267,11 +628,11 @@ grovefs manager status --server 10.0.0.5:50055 \
 
 # Measure the view tree and bytes; striped stores need every data-server
 grovefs du --meta-server 10.0.0.5:50110 --view team \
-  --data-servers 10.0.0.5:50100
+  --data-servers 10.0.0.5:50100,10.0.0.8:50100
 
 # Scan orphaned objects through the control plane and print JSON
 grovefs gc --control-server 10.0.0.5:50111 \
-  --api-key "$ADMIN_KEY" --data-servers 10.0.0.5:50100 \
+  --api-key "$ADMIN_KEY" --data-servers 10.0.0.5:50100,10.0.0.8:50100 \
   --older-than 1h --json
 
 # Rebuild the reference ledger and inspect session/resident state
@@ -283,31 +644,6 @@ grovefs view --control-server 10.0.0.5:50111 --api-key "$ADMIN_KEY" \
 # Export metadata offline; migrate the actual bytes separately
 grovefs view --meta-dir /data/cluster export --view team --out team.jsonl
 ```
-
-## Architecture at a glance
-
-```text
- AI Agent / CLI / POSIX application
-              |
-         POSIX system calls
-              |
-       mount process (FUSE)
-         |            |
-   Metadata RPC    Data RPC
-         |            |
-    meta-server   data-server
-         |            |
-  SQLite / PG /    blocks/
-  treedb engine    local or striped storage
-         ^
-         | signed roster (mount bootstrap only)
-      manager
-```
-
-- **meta-server** owns directory trees, inodes, locks, view definitions, keys, and audit records.
-- **data-server** owns the bytes; the manager can declare multiple data-servers as stripe members.
-- **manager** issues and verifies deployment topology only; it does not proxy file reads or writes.
-- **Clients** keep no authoritative metadata or bytes locally; caches are disposable accelerators.
 
 ## Current development focus
 
