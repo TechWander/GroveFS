@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 820" role="img" aria-labelledby="title desc">
+  <title id="title">Shape 2: PostgreSQL single meta-server topology</title>
+  <desc id="desc">One meta-server stores every view tree in its own PostgreSQL schema and keeps the six base control-plane tables in the grovefs_control schema of the same PostgreSQL instance.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#475569"/></marker>
+    <marker id="arrowBlue" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2563eb"/></marker>
+    <style>
+      .bg { fill: #ffffff; stroke: #e2e8f0; }
+      .box { fill: #ffffff; stroke: #94a3b8; stroke-width: 1.5; }
+      .blue { fill: #eff6ff; stroke: #2563eb; stroke-width: 1.5; }
+      .green { fill: #ecfdf5; stroke: #059669; stroke-width: 1.5; }
+      .violet { fill: #f5f3ff; stroke: #7c3aed; stroke-width: 1.5; }
+      .amber { fill: #fffbeb; stroke: #d97706; stroke-width: 1.5; }
+      .flow { fill: none; stroke: #475569; stroke-width: 2; marker-end: url(#arrow); }
+      .flow-blue { fill: none; stroke: #2563eb; stroke-width: 2; marker-end: url(#arrowBlue); }
+      .title { fill: #0f172a; font-size: 22px; font-weight: 700; text-anchor: middle; dominant-baseline: middle; }
+      .head { fill: #0f172a; font-size: 18px; font-weight: 700; text-anchor: middle; dominant-baseline: middle; }
+      .label { fill: #334155; font-size: 15px; text-anchor: middle; dominant-baseline: middle; }
+      .small { fill: #64748b; font-size: 13px; text-anchor: middle; dominant-baseline: middle; }
+      .mono { fill: #334155; font-size: 13px; font-family: "JetBrains Mono", "Noto Sans Mono", monospace; text-anchor: middle; dominant-baseline: middle; }
+      text { font-family: Inter, "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="8" y="8" width="1384" height="804" rx="20"/>
+  <text class="title" x="700" y="42">Shape 2 · PostgreSQL: one meta-server, one database</text>
+
+  <rect class="blue" x="55" y="300" width="220" height="120" rx="14"/>
+  <text class="head" x="165" y="337">FUSE clients</text>
+  <text class="small" x="165" y="371">ordinary POSIX IO</text>
+
+  <rect class="green" x="350" y="270" width="310" height="180" rx="14"/>
+  <text class="head" x="505" y="310">meta-server</text>
+  <text class="label" x="505" y="346">one authoritative process</text>
+  <text class="small" x="505" y="378">--meta-store postgres://...</text>
+  <text class="small" x="505" y="406">mount :50110 / control :50111</text>
+
+  <rect class="amber" x="350" y="520" width="310" height="110" rx="14"/>
+  <text class="head" x="505" y="552">&lt;meta-dir&gt;</text>
+  <text class="small" x="505" y="584">configuration and logs only</text>
+  <text class="small" x="505" y="610">no view trees</text>
+
+  <rect class="violet" x="770" y="135" width="570" height="555" rx="18"/>
+  <text class="head" x="1055" y="175">One PostgreSQL instance</text>
+
+  <rect class="box" x="810" y="215" width="490" height="175" rx="12"/>
+  <text class="head" x="1055" y="247">grovefs_control · 6 base tables</text>
+  <text class="mono" x="1055" y="282">api_keys · mcp_calls · view_defs</text>
+  <text class="mono" x="1055" y="312">web_accounts · web_grants</text>
+  <text class="mono" x="1055" y="342">view_placement</text>
+  <text class="small" x="1055" y="372">definitions, keys, accounts, audit, PG instance routing</text>
+
+  <rect class="box" x="810" y="425" width="490" height="210" rx="12"/>
+  <text class="head" x="1055" y="458">Per-view tree schemas</text>
+  <rect class="blue" x="845" y="492" width="190" height="92" rx="10"/>
+  <text class="head" x="940" y="524">alice</text>
+  <text class="mono" x="940" y="556">grovefs_v_616c696365</text>
+  <rect class="blue" x="1075" y="492" width="190" height="92" rx="10"/>
+  <text class="head" x="1170" y="524">team</text>
+  <text class="mono" x="1170" y="556">grovefs_v_7465616d</text>
+  <text class="small" x="1055" y="614">one schema per physical base view</text>
+
+  <path class="flow-blue" d="M275 360 H350"/>
+  <text class="small" x="312" y="340">metadata</text>
+  <path class="flow" d="M660 360 H770"/>
+  <text class="label" x="715" y="336">trees +</text>
+  <text class="label" x="715" y="360">control plane</text>
+
+  <rect class="blue" x="55" y="715" width="1295" height="62" rx="12"/>
+  <text class="label" x="702" y="741">Startup banner: one schema per view in PostgreSQL; &lt;base&gt; holds no trees</text>
+  <text class="small" x="702" y="765">Core: view schemas and grovefs_control live in the same PostgreSQL instance.</text>
+</svg>

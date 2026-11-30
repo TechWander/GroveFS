@@ -79,6 +79,66 @@ The single-host tier still runs four independent processes: manager handles moun
 
 ![Single-host development topology: manager, meta-server, data-server, and mount run as four processes on one Linux host](assets/topology-single-host.svg)
 
+### Metadata deployment shapes
+
+Shapes 1–3 describe where one meta-server keeps its view trees and control plane. Shapes 4–6 are the three backend variants of multi-meta-server sharding. Shapes 5 and 6 are backend variants of Shape 4; all three share “multiple meta-servers + sharding.” All six shapes use the same client protocol and mount command, and differ only in server topology, tree backend, and control-plane location.
+
+| # | Shape | View-tree location | Control-plane location | Evidence / status | Diagram focus |
+| --- | --- | --- | --- | --- | --- |
+| 1 | SQLite single-host / distributed | Local to each meta-server: `<meta-dir>/meta/<view>/<view>.db` | The same local `<meta-dir>/meta/_control/` trio, beside the view trees | Source banner `one db file per view under <base>/meta/`; quick-start run | One host or a few processes; SQLite files side by side |
+| 2 | PostgreSQL, one meta-server | PostgreSQL; one `grovefs_v_<hex>` schema per view | `grovefs_control` in the same PostgreSQL instance (6 base tables) | Source banner `one schema per view in PostgreSQL; <base> holds no trees` | One meta-server connects to one PostgreSQL instance; trees and control plane share the database |
+| 3 | treedb, one meta-server | treedb engine; `--meta-store treedb://host:port` | Local SQLite under `<meta-dir>/meta/_control/`; `.layout` definitions also stay local | Experimental; `StoreKind::Treedb.control_uri()` returns `None`; status line `treedb serves trees, not accounts` | Trees in the engine, control plane on local disk |
+| 4 | Multi-meta-server sharding, SQLite backend | Local SQLite on each meta-server | Requires shared PostgreSQL `grovefs_control`; `meta_placement` decides the home | ADR-0006 + `tests/shard_routing.rs` e2e; reads `meta_placement` directly | Multiple meta-servers + shared PostgreSQL + placement table |
+| 5 | Multi-meta-server sharding, PostgreSQL backend | Different per-view schemas in the same PostgreSQL instance | `grovefs_control` in the same PostgreSQL instance; `meta_placement` decides the home | ADR-0006 + `tests/shard_routing.rs` e2e; `--shard-ring` points to the same URI | Meta-servers serve by home row; trees and control plane share the database |
+| 6 | Multi-meta-server sharding, treedb backend | Multiple treedb engines; comma-list `--meta-store treedb://a,b,...` | Requires shared PostgreSQL `grovefs_control`; per-node local SQLite is not supported | Experimental / documentation-derived: ADR-0004 + ADR-0006 combination; no dedicated e2e claimed | Multiple meta-servers + shared PostgreSQL + treedb engine pool |
+
+The six base PostgreSQL control-plane tables are `api_keys`, `mcp_calls`, `view_defs`, `web_accounts`, `web_grants`, and `view_placement`; multi-meta-server sharding adds `meta_placement`. `view_placement` records which PostgreSQL instance holds a view tree, while `meta_placement` records which meta-server process serves that view. They answer different questions.
+
+> **Shape 6 fact boundary.** “Multiple meta-servers + treedb + a separate local SQLite control plane on each node” is not a currently supported shape. `--shard-ring` requires every instance to read the same PostgreSQL placement table, so treedb sharding must also provide `--control-plane postgres://…`. treedb changes only where view trees live; it does not relax the control-plane requirement.
+
+#### Shape 1: SQLite single-host / distributed
+
+![Shape 1: one meta-server keeps per-view SQLite tree files beside the local control-plane files](assets/topology-shape1-sqlite.svg)
+
+Trees and the control plane share one local SQLite layout, with no external database.
+
+#### Shape 2: PostgreSQL, one meta-server
+
+![Shape 2: one meta-server keeps per-view schemas and grovefs_control in the same PostgreSQL instance](assets/topology-shape2-postgres.svg)
+
+Each tree gets its own schema, and the control plane lives in the same PostgreSQL instance.
+
+#### Shape 3: treedb, one meta-server
+
+![Shape 3: meta-server writes view trees to a treedb engine and keeps the control plane in local SQLite](assets/topology-shape3-treedb.svg)
+
+Trees in the engine, control plane on local disk—the two halves are physically separate.
+
+#### Shape 4: Multi-meta-server sharding, SQLite backend
+
+![Shape 4: multiple meta-servers keep local SQLite trees and share the PostgreSQL meta_placement control plane](assets/topology-shape4-sqlite-sharded.svg)
+
+Each tree stays on its own node, and ownership comes only from one placement table in shared PostgreSQL.
+
+#### Shape 5: Multi-meta-server sharding, PostgreSQL backend
+
+![Shape 5: multiple meta-servers connect to one PostgreSQL instance and serve different view schemas by meta_placement rows](assets/topology-shape5-postgres-sharded.svg)
+
+Trees and the control plane share one database; sharding changes only which meta-server serves each schema.
+
+#### Shape 6: Multi-meta-server sharding, treedb backend
+
+![Shape 6: multiple meta-servers share a PostgreSQL control plane and distribute view trees across a treedb engine pool](assets/topology-shape6-treedb-sharded.svg)
+
+Trees live in the shared engine pool, while routing and governance stay in shared PostgreSQL—the control plane cannot be split across nodes.
+
+#### treedb governance boundaries and multi-instance placement
+
+- **Offline CLI boundary**: `view`, `mcp`, `refs`, `gc` (and `du`) reject `--meta-store treedb://…` immediately. Governance must go through the meta-server remote control plane; subcommands that support remote governance use `--control-server`, rather than letting the CLI drive the engine directly.
+- **New-tree placement**: a comma-list such as `--meta-store treedb://a,b,...` places each new tree on the “least-loaded writable instance.” The ordered criteria are reachable and writable, fewest trees, fewest nodes, fewest cumulative write operations, then serve-set order. Name hashing is only a fallback when no writable engine can be probed.
+- **Existing-tree resolution**: existing trees are not re-placed. The server queries each engine's `ListViews`, and the engine-side listing is authoritative.
+- **Evidence boundary**: the single-instance treedb shape and multi-engine placement have source banners and ADR-0004 measurements. Multi-meta-server × treedb sharding is a combination supported by ADR-0004 and ADR-0006, but this README does not present it as a dedicated end-to-end measurement.
+
 ## Quick start in 5 minutes
 
 ### Requirements
@@ -228,7 +288,7 @@ This is an unauthenticated loopback demo. Before exposing the services, enable a
 
 ## Deployment guide
 
-All three deployment tiers share the same client protocol and mount command. The differences are in server topology, metadata backend, and operational model.
+All three deployment tiers share the same client protocol and mount command. The differences are in server topology, metadata backend, and operational model. The six metadata shapes above refine where trees and the control plane live; they are orthogonal to the three operational tiers below.
 
 ### Choosing a deployment tier
 

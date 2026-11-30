@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 820" role="img" aria-labelledby="title desc">
+  <title id="title">Shape 6: multi meta-server sharding with a treedb engine pool</title>
+  <desc id="desc">Two experimental treedb-backed meta-servers share a PostgreSQL control plane for routing and governance while storing view trees in a pool of treedb engines. New trees choose the least-loaded writable engine; existing trees resolve through engine listings.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#475569"/></marker>
+    <marker id="arrowBlue" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2563eb"/></marker>
+    <marker id="arrowViolet" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7c3aed"/></marker>
+    <style>
+      .bg { fill: #ffffff; stroke: #e2e8f0; }
+      .pool { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1.5; stroke-dasharray: 8 6; }
+      .box { fill: #ffffff; stroke: #94a3b8; stroke-width: 1.5; }
+      .blue { fill: #eff6ff; stroke: #2563eb; stroke-width: 1.5; }
+      .green { fill: #ecfdf5; stroke: #059669; stroke-width: 1.5; }
+      .violet { fill: #f5f3ff; stroke: #7c3aed; stroke-width: 1.5; }
+      .amber { fill: #fffbeb; stroke: #d97706; stroke-width: 1.5; }
+      .flow { fill: none; stroke: #475569; stroke-width: 2; marker-end: url(#arrow); }
+      .flow-blue { fill: none; stroke: #2563eb; stroke-width: 2; marker-end: url(#arrowBlue); }
+      .flow-violet { fill: none; stroke: #7c3aed; stroke-width: 2; stroke-dasharray: 7 5; marker-end: url(#arrowViolet); }
+      .title { fill: #0f172a; font-size: 22px; font-weight: 700; text-anchor: middle; dominant-baseline: middle; }
+      .head { fill: #0f172a; font-size: 18px; font-weight: 700; text-anchor: middle; dominant-baseline: middle; }
+      .label { fill: #334155; font-size: 15px; text-anchor: middle; dominant-baseline: middle; }
+      .small { fill: #64748b; font-size: 13px; text-anchor: middle; dominant-baseline: middle; }
+      .mono { fill: #334155; font-size: 13px; font-family: "JetBrains Mono", "Noto Sans Mono", monospace; text-anchor: middle; dominant-baseline: middle; }
+      text { font-family: Inter, "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="8" y="8" width="1384" height="804" rx="20"/>
+  <text class="title" x="700" y="42">Shape 6 · Sharded meta-servers with a treedb engine pool</text>
+
+  <rect class="blue" x="55" y="245" width="200" height="105" rx="14"/>
+  <text class="head" x="155" y="282">FUSE clients</text>
+  <text class="small" x="155" y="316">entry can be either shard</text>
+  <rect class="blue" x="55" y="495" width="200" height="105" rx="14"/>
+  <text class="head" x="155" y="532">FUSE clients</text>
+  <text class="small" x="155" y="566">E_SHARD follows home</text>
+
+  <rect class="green" x="315" y="185" width="285" height="150" rx="14"/>
+  <text class="head" x="457" y="220">meta-server m1</text>
+  <text class="small" x="457" y="253">--shard-id m1</text>
+  <text class="mono" x="457" y="282">--meta-store treedb://a,b</text>
+  <text class="small" x="457" y="312">EXPERIMENTAL</text>
+
+  <rect class="green" x="315" y="475" width="285" height="150" rx="14"/>
+  <text class="head" x="457" y="510">meta-server m2</text>
+  <text class="small" x="457" y="543">--shard-id m2</text>
+  <text class="mono" x="457" y="572">--meta-store treedb://a,b</text>
+  <text class="small" x="457" y="602">EXPERIMENTAL</text>
+
+  <rect class="violet" x="930" y="120" width="400" height="235" rx="18"/>
+  <text class="head" x="1130" y="155">Shared PostgreSQL control plane</text>
+  <text class="label" x="1130" y="188">--control-plane postgres://...</text>
+  <rect class="box" x="960" y="215" width="340" height="110" rx="12"/>
+  <text class="head" x="1130" y="244">grovefs_control</text>
+  <text class="mono" x="1130" y="276">meta_placement</text>
+  <text class="small" x="1130" y="304">routing + governance authority</text>
+
+  <rect class="pool" x="700" y="405" width="630" height="285" rx="18"/>
+  <text class="head" x="1015" y="440">Shared treedb engine pool</text>
+  <rect class="blue" x="735" y="475" width="245" height="125" rx="12"/>
+  <text class="head" x="857" y="508">treedb engine A</text>
+  <text class="small" x="857" y="540">trees: alice, ...</text>
+  <text class="small" x="857" y="570">writable · load stats</text>
+  <rect class="blue" x="1045" y="475" width="245" height="125" rx="12"/>
+  <text class="head" x="1167" y="508">treedb engine B</text>
+  <text class="small" x="1167" y="540">trees: team, ...</text>
+  <text class="small" x="1167" y="570">writable · load stats</text>
+  <text class="label" x="1015" y="635">new tree → least-loaded writable engine</text>
+  <text class="small" x="1015" y="665">existing tree → engine ListViews is authoritative</text>
+
+  <path class="flow-blue" d="M255 292 H315"/>
+  <path class="flow-blue" d="M255 542 H315"/>
+  <path class="flow-violet" d="M600 245 C760 245 760 210 930 210"/>
+  <path class="flow-violet" d="M600 535 C760 535 760 290 930 290"/>
+  <text class="small" x="765" y="185">shared routing table</text>
+  <path class="flow-blue" d="M600 295 C660 295 660 520 735 520"/>
+  <path class="flow-blue" d="M600 585 C660 585 660 560 735 560"/>
+  <path class="flow-blue" d="M600 310 C680 310 680 500 1045 500"/>
+  <path class="flow-blue" d="M600 600 C680 600 680 575 1045 575"/>
+  <text class="small" x="650" y="455">tree RPC</text>
+
+  <rect class="amber" x="55" y="715" width="1295" height="62" rx="12"/>
+  <text class="label" x="702" y="741">Multi-meta-server sharding requires shared PostgreSQL; per-node SQLite control planes are not supported.</text>
+  <text class="small" x="702" y="765">Core: trees live in the engine pool, while routing and governance stay in one shared control plane.</text>
+</svg>

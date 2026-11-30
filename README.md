@@ -79,6 +79,66 @@ roster 是 manager 签发的部署成员清单，包含 meta/data 地址、epoch
 
 ![单机开发拓扑：manager、meta-server、data-server 与 mount 四个进程运行在同一台 Linux 主机](assets/topology-single-host.svg)
 
+### 元数据部署形态
+
+前三种形态回答“一个 meta-server 的视图树与控制面分别落在哪里”；形态 4–6 是多 meta-server 分片的三个后端变体。形态 5 和形态 6 是形态 4 的后端变体，三者共同点是“多 meta-server + 分片”。六种形态共享同一套客户端协议与挂载命令，差异只在服务端拓扑、树后端和控制面落点。
+
+| # | 形态 | 视图树落点 | 控制面落点 | 证据 / 状态 | 图示重点 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | SQLite 单机/分布式 | 各 meta-server 本地 `<meta-dir>/meta/<view>/<view>.db` | 同一 `<meta-dir>/meta/_control/` 三件套，与视图树并列 | 源码横幅 `one db file per view under <base>/meta/`；快速上手实测 | 单机或少量进程同机，SQLite 文件并列 |
+| 2 | PG 单 meta-server | PostgreSQL；每视图一个 `grovefs_v_<hex>` schema | 同一个 PG 实例的 `grovefs_control`（基础 6 表） | 源码横幅 `one schema per view in PostgreSQL; <base> holds no trees` | 一个 meta-server 连一个 PG；树与控制面同库 |
+| 3 | treedb 单 meta-server | treedb 引擎；`--meta-store treedb://host:port` | 本地 SQLite `<meta-dir>/meta/_control/`；`.layout` 定义也留本地 | 实验性；`StoreKind::Treedb.control_uri()` 返回 `None`；状态行 `treedb serves trees, not accounts` | 树在引擎，控制面在本地 |
+| 4 | 多 meta-server 分片（SQLite 后端） | 各 meta-server 各自本地 SQLite | 必须共享 PostgreSQL `grovefs_control`；`meta_placement` 决定 home | ADR-0006 + `tests/shard_routing.rs` e2e；实读 `meta_placement` | 多 meta-server + 共享 PG + 放置表 |
+| 5 | 多 meta-server 分片（PG 后端） | 同一个 PG 实例内的不同 per-view schema | 同一个 PG 实例的 `grovefs_control`；`meta_placement` 决定 home | ADR-0006 + `tests/shard_routing.rs` e2e；`--shard-ring` 指向同一 URI | 多 meta-server 按 home 行服务；树与控制面同库 |
+| 6 | 多 meta-server 分片（treedb 后端） | 多台 treedb 引擎；逗号列表 `--meta-store treedb://a,b,...` | 必须共享 PostgreSQL `grovefs_control`；不能各用本地 SQLite | 实验性/文档推导：ADR-0004 + ADR-0006 组合；未声称专项 e2e | 多 meta-server + 共享 PG + treedb 引擎池 |
+
+PG 基础控制面的 6 张表是 `api_keys`、`mcp_calls`、`view_defs`、`web_accounts`、`web_grants`、`view_placement`；启用多 meta-server 分片后，再增加 `meta_placement`。`view_placement` 记录 PG 视图树落在哪台 PG 实例，`meta_placement` 记录哪个 meta-server 进程服务该视图；两者回答不同问题。
+
+> **形态 6 的事实边界。** “多 meta-server + treedb + 各自本地 SQLite 控制面”不是当前支持形状。`--shard-ring` 要求所有实例读取同一张 PostgreSQL 放置表，因此 treedb 分片也必须额外提供 `--control-plane postgres://…`；treedb 只改变视图树落点，不改变控制面约束。
+
+#### 形态 1：SQLite 单机/分布式
+
+![形态 1：一个 meta-server 将视图 SQLite 文件与本地控制面文件并列存放](assets/topology-shape1-sqlite.svg)
+
+树与控制面同在本机 SQLite，文件并列，零外部数据库。
+
+#### 形态 2：PG 单 meta-server
+
+![形态 2：一个 meta-server 将每视图 schema 与 grovefs_control 放在同一个 PostgreSQL 实例](assets/topology-shape2-postgres.svg)
+
+一棵树一个 schema，控制面也在同一个 PG 实例。
+
+#### 形态 3：treedb 单 meta-server
+
+![形态 3：meta-server 将视图树写入 treedb 引擎，将控制面留在本地 SQLite](assets/topology-shape3-treedb.svg)
+
+树在引擎，控制面在本地——两半物理分离。
+
+#### 形态 4：多 meta-server 分片（SQLite 后端）
+
+![形态 4：多个 meta-server 各持本地 SQLite 树，并共享 PostgreSQL meta_placement 控制面](assets/topology-shape4-sqlite-sharded.svg)
+
+树各留本机，归属只认共享 PG 的一张放置表。
+
+#### 形态 5：多 meta-server 分片（PG 后端）
+
+![形态 5：多个 meta-server 连接同一个 PostgreSQL，按 meta_placement 行服务不同视图 schema](assets/topology-shape5-postgres-sharded.svg)
+
+树与控制面同库，分片只改变谁服务哪个 schema。
+
+#### 形态 6：多 meta-server 分片（treedb 后端）
+
+![形态 6：多个 meta-server 共享 PostgreSQL 控制面，并将视图树分布在 treedb 引擎池](assets/topology-shape6-treedb-sharded.svg)
+
+树在共享引擎池，路由与治理在共享 PG——控制面不能分藏。
+
+#### treedb 治理边界与多实例放置
+
+- **离线 CLI 边界**：`view`、`mcp`、`refs`、`gc`（以及 `du`）带 `--meta-store treedb://…` 会被当场拒绝；治理必须走 `meta-server` 的远程控制面，支持远程治理的子命令使用 `--control-server`，而不是让 CLI 直接驱动引擎。
+- **新树放置**：逗号列表 `--meta-store treedb://a,b,...` 将新树放在“最闲的可写实例”。判据依次为可达且可写、树数最少、节点数最少、累计写 op 最少、serve set 顺序；名称哈希只在无法探测到可写引擎时兜底。
+- **已有树解析**：已存在的树不再重新计算放置，而是逐台查询引擎 `ListViews`，以引擎侧清单为准。
+- **证据边界**：treedb 单实例与多引擎放置有源码横幅和 ADR-0004 实测；多 meta-server × treedb 分片是 ADR-0004 与 ADR-0006 支持的组合，但本文不把它写成已有专项端到端实测。
+
 ## 5 分钟快速上手
 
 ### 环境要求
@@ -228,7 +288,7 @@ kill "$META" "$DATA" "$MGR" 2>/dev/null || true
 
 ## 部署指南
 
-三档部署共享同一套客户端协议和挂载命令，区别主要在服务端拓扑、元数据后端和运维方式。
+三档部署共享同一套客户端协议和挂载命令，区别主要在服务端拓扑、元数据后端和运维方式。上面的六种元数据形态细分“树与控制面落在哪里”，与下面的三档运维选型正交。
 
 ### 部署选型建议
 

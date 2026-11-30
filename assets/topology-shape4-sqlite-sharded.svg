@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 820" role="img" aria-labelledby="title desc">
+  <title id="title">Shape 4: multi meta-server sharding with SQLite trees</title>
+  <desc id="desc">Two meta-servers keep their view trees in local SQLite and share one PostgreSQL control plane. The grovefs_control.meta_placement table records which shard serves each view.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#475569"/></marker>
+    <marker id="arrowBlue" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2563eb"/></marker>
+    <marker id="arrowViolet" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7c3aed"/></marker>
+    <style>
+      .bg { fill: #ffffff; stroke: #e2e8f0; }
+      .group { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1.5; stroke-dasharray: 8 6; }
+      .box { fill: #ffffff; stroke: #94a3b8; stroke-width: 1.5; }
+      .blue { fill: #eff6ff; stroke: #2563eb; stroke-width: 1.5; }
+      .green { fill: #ecfdf5; stroke: #059669; stroke-width: 1.5; }
+      .violet { fill: #f5f3ff; stroke: #7c3aed; stroke-width: 1.5; }
+      .amber { fill: #fffbeb; stroke: #d97706; stroke-width: 1.5; }
+      .flow { fill: none; stroke: #475569; stroke-width: 2; marker-end: url(#arrow); }
+      .flow-blue { fill: none; stroke: #2563eb; stroke-width: 2; marker-end: url(#arrowBlue); }
+      .flow-violet { fill: none; stroke: #7c3aed; stroke-width: 2; stroke-dasharray: 7 5; marker-end: url(#arrowViolet); }
+      .title { fill: #0f172a; font-size: 22px; font-weight: 700; text-anchor: middle; dominant-baseline: middle; }
+      .head { fill: #0f172a; font-size: 18px; font-weight: 700; text-anchor: middle; dominant-baseline: middle; }
+      .label { fill: #334155; font-size: 15px; text-anchor: middle; dominant-baseline: middle; }
+      .small { fill: #64748b; font-size: 13px; text-anchor: middle; dominant-baseline: middle; }
+      .mono { fill: #334155; font-size: 13px; font-family: "JetBrains Mono", "Noto Sans Mono", monospace; text-anchor: middle; dominant-baseline: middle; }
+      text { font-family: Inter, "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="8" y="8" width="1384" height="804" rx="20"/>
+  <text class="title" x="700" y="42">Shape 4 · Sharded meta-servers with local SQLite trees</text>
+
+  <rect class="blue" x="55" y="245" width="200" height="105" rx="14"/>
+  <text class="head" x="155" y="282">FUSE clients</text>
+  <text class="small" x="155" y="316">entry can be either shard</text>
+  <rect class="blue" x="55" y="495" width="200" height="105" rx="14"/>
+  <text class="head" x="155" y="532">FUSE clients</text>
+  <text class="small" x="155" y="566">E_SHARD follows home</text>
+
+  <rect class="group" x="300" y="135" width="585" height="245" rx="18"/>
+  <text class="small" x="322" y="162">shard m1 · --shard-id m1</text>
+  <rect class="green" x="330" y="190" width="245" height="140" rx="12"/>
+  <text class="head" x="452" y="225">meta-server m1</text>
+  <text class="small" x="452" y="258">mount :50110</text>
+  <text class="small" x="452" y="286">control :50111</text>
+  <rect class="box" x="620" y="190" width="230" height="140" rx="12"/>
+  <text class="head" x="735" y="225">local SQLite</text>
+  <text class="mono" x="735" y="258">meta/alice/alice.db</text>
+  <text class="small" x="735" y="290">tree owned by m1</text>
+
+  <rect class="group" x="300" y="425" width="585" height="245" rx="18"/>
+  <text class="small" x="322" y="452">shard m2 · --shard-id m2</text>
+  <rect class="green" x="330" y="480" width="245" height="140" rx="12"/>
+  <text class="head" x="452" y="515">meta-server m2</text>
+  <text class="small" x="452" y="548">mount :50110</text>
+  <text class="small" x="452" y="576">control :50111</text>
+  <rect class="box" x="620" y="480" width="230" height="140" rx="12"/>
+  <text class="head" x="735" y="515">local SQLite</text>
+  <text class="mono" x="735" y="548">meta/team/team.db</text>
+  <text class="small" x="735" y="580">tree owned by m2</text>
+
+  <rect class="violet" x="975" y="135" width="360" height="535" rx="18"/>
+  <text class="head" x="1155" y="175">Shared PostgreSQL</text>
+  <text class="label" x="1155" y="208">grovefs_control</text>
+  <rect class="box" x="1005" y="245" width="300" height="175" rx="12"/>
+  <text class="head" x="1155" y="277">meta_placement</text>
+  <text class="mono" x="1155" y="314">alice → m1</text>
+  <text class="mono" x="1155" y="346">team  → m2</text>
+  <text class="small" x="1155" y="386">one row decides the home</text>
+  <rect class="box" x="1005" y="450" width="300" height="175" rx="12"/>
+  <text class="head" x="1155" y="482">Other control tables</text>
+  <text class="small" x="1155" y="518">definitions · keys · accounts</text>
+  <text class="small" x="1155" y="548">audit · placement metadata</text>
+  <text class="small" x="1155" y="590">same authority for every shard</text>
+
+  <path class="flow-blue" d="M255 292 H330"/>
+  <path class="flow-blue" d="M255 542 H330"/>
+  <path class="flow-violet" d="M885 255 C930 255 930 300 975 300"/>
+  <path class="flow-violet" d="M885 545 C930 545 930 430 975 430"/>
+  <text class="small" x="930" y="235">read/write rows</text>
+  <path class="flow-violet" d="M330 310 C300 310 300 335 255 335"/>
+  <text class="small" x="292" y="365">E_SHARD + home</text>
+
+  <rect class="amber" x="55" y="715" width="1295" height="62" rx="12"/>
+  <text class="label" x="702" y="741">--shard-ring requires one shared PostgreSQL control plane.</text>
+  <text class="small" x="702" y="765">SQLite trees stay local; moving one to another meta-server requires export/import, not a placement-row flip.</text>
+</svg>

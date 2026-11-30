@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 820" role="img" aria-labelledby="title desc">
+  <title id="title">Shape 5: multi meta-server sharding with PostgreSQL trees</title>
+  <desc id="desc">Two meta-servers point at the same PostgreSQL instance. Per-view schemas hold the trees, while grovefs_control.meta_placement records which shard-id serves each view.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#475569"/></marker>
+    <marker id="arrowBlue" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2563eb"/></marker>
+    <marker id="arrowViolet" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7c3aed"/></marker>
+    <style>
+      .bg { fill: #ffffff; stroke: #e2e8f0; }
+      .box { fill: #ffffff; stroke: #94a3b8; stroke-width: 1.5; }
+      .blue { fill: #eff6ff; stroke: #2563eb; stroke-width: 1.5; }
+      .green { fill: #ecfdf5; stroke: #059669; stroke-width: 1.5; }
+      .violet { fill: #f5f3ff; stroke: #7c3aed; stroke-width: 1.5; }
+      .amber { fill: #fffbeb; stroke: #d97706; stroke-width: 1.5; }
+      .flow { fill: none; stroke: #475569; stroke-width: 2; marker-end: url(#arrow); }
+      .flow-blue { fill: none; stroke: #2563eb; stroke-width: 2; marker-end: url(#arrowBlue); }
+      .flow-violet { fill: none; stroke: #7c3aed; stroke-width: 2; stroke-dasharray: 7 5; marker-end: url(#arrowViolet); }
+      .title { fill: #0f172a; font-size: 22px; font-weight: 700; text-anchor: middle; dominant-baseline: middle; }
+      .head { fill: #0f172a; font-size: 18px; font-weight: 700; text-anchor: middle; dominant-baseline: middle; }
+      .label { fill: #334155; font-size: 15px; text-anchor: middle; dominant-baseline: middle; }
+      .small { fill: #64748b; font-size: 13px; text-anchor: middle; dominant-baseline: middle; }
+      .mono { fill: #334155; font-size: 13px; font-family: "JetBrains Mono", "Noto Sans Mono", monospace; text-anchor: middle; dominant-baseline: middle; }
+      text { font-family: Inter, "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="8" y="8" width="1384" height="804" rx="20"/>
+  <text class="title" x="700" y="42">Shape 5 · Sharded meta-servers with PostgreSQL trees</text>
+
+  <rect class="blue" x="55" y="245" width="200" height="105" rx="14"/>
+  <text class="head" x="155" y="282">FUSE clients</text>
+  <text class="small" x="155" y="316">entry can be either shard</text>
+  <rect class="blue" x="55" y="495" width="200" height="105" rx="14"/>
+  <text class="head" x="155" y="532">FUSE clients</text>
+  <text class="small" x="155" y="566">E_SHARD follows home</text>
+
+  <rect class="green" x="330" y="190" width="280" height="140" rx="14"/>
+  <text class="head" x="470" y="225">meta-server m1</text>
+  <text class="small" x="470" y="258">--shard-id m1</text>
+  <text class="small" x="470" y="286">same PostgreSQL URI</text>
+  <text class="small" x="470" y="314">home row: alice</text>
+
+  <rect class="green" x="330" y="480" width="280" height="140" rx="14"/>
+  <text class="head" x="470" y="515">meta-server m2</text>
+  <text class="small" x="470" y="548">--shard-id m2</text>
+  <text class="small" x="470" y="576">same PostgreSQL URI</text>
+  <text class="small" x="470" y="604">home row: team</text>
+
+  <rect class="violet" x="760" y="135" width="575" height="535" rx="18"/>
+  <text class="head" x="1047" y="175">One shared PostgreSQL instance</text>
+
+  <rect class="box" x="800" y="215" width="495" height="165" rx="12"/>
+  <text class="head" x="1047" y="247">grovefs_control</text>
+  <text class="mono" x="1047" y="282">meta_placement: alice → m1</text>
+  <text class="mono" x="1047" y="312">meta_placement: team  → m2</text>
+  <text class="small" x="1047" y="350">shard-id identifies the process; the row selects its home views</text>
+
+  <rect class="box" x="800" y="415" width="495" height="210" rx="12"/>
+  <text class="head" x="1047" y="448">Per-view tree schemas</text>
+  <rect class="blue" x="835" y="482" width="200" height="95" rx="10"/>
+  <text class="head" x="935" y="514">alice</text>
+  <text class="mono" x="935" y="546">grovefs_v_616c696365</text>
+  <rect class="blue" x="1060" y="482" width="200" height="95" rx="10"/>
+  <text class="head" x="1160" y="514">team</text>
+  <text class="mono" x="1160" y="546">grovefs_v_7465616d</text>
+  <text class="small" x="1047" y="606">trees and placement rows are in the same database</text>
+
+  <path class="flow-blue" d="M255 292 H330"/>
+  <path class="flow-blue" d="M255 542 H330"/>
+  <path class="flow-violet" d="M610 255 C690 255 690 295 760 295"/>
+  <path class="flow-violet" d="M610 545 C690 545 690 430 760 430"/>
+  <text class="small" x="685" y="235">shared control plane</text>
+  <path class="flow-blue" d="M610 305 C700 305 700 520 800 520"/>
+  <path class="flow-blue" d="M610 575 C700 575 700 550 800 550"/>
+  <text class="small" x="706" y="500">tree schemas</text>
+
+  <rect class="amber" x="55" y="715" width="1295" height="62" rx="12"/>
+  <text class="label" x="702" y="741">--shard-ring points at the same PostgreSQL URI on every meta-server.</text>
+  <text class="small" x="702" y="765">Core: sharding changes who serves a schema; view move --to-meta changes the placement row without copying the tree.</text>
+</svg>

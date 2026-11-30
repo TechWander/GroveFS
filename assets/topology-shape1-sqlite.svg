@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 820" role="img" aria-labelledby="title desc">
+  <title id="title">Shape 1: SQLite single-host or distributed metadata topology</title>
+  <desc id="desc">One meta-server keeps per-view SQLite tree files and the local control-plane database under the same meta directory. Data servers hold file bytes independently.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#475569"/></marker>
+    <marker id="arrowBlue" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2563eb"/></marker>
+    <marker id="arrowGreen" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#059669"/></marker>
+    <style>
+      .bg { fill: #ffffff; stroke: #e2e8f0; }
+      .host { fill: #f8fafc; stroke: #94a3b8; stroke-width: 1.5; stroke-dasharray: 9 7; }
+      .box { fill: #ffffff; stroke: #94a3b8; stroke-width: 1.5; }
+      .blue { fill: #eff6ff; stroke: #2563eb; stroke-width: 1.5; }
+      .green { fill: #ecfdf5; stroke: #059669; stroke-width: 1.5; }
+      .violet { fill: #f5f3ff; stroke: #7c3aed; stroke-width: 1.5; }
+      .amber { fill: #fffbeb; stroke: #d97706; stroke-width: 1.5; }
+      .flow { fill: none; stroke: #475569; stroke-width: 2; marker-end: url(#arrow); }
+      .flow-blue { fill: none; stroke: #2563eb; stroke-width: 2; marker-end: url(#arrowBlue); }
+      .flow-green { fill: none; stroke: #059669; stroke-width: 2; marker-end: url(#arrowGreen); }
+      .title { fill: #0f172a; font-size: 22px; font-weight: 700; text-anchor: middle; dominant-baseline: middle; }
+      .head { fill: #0f172a; font-size: 18px; font-weight: 700; text-anchor: middle; dominant-baseline: middle; }
+      .label { fill: #334155; font-size: 15px; text-anchor: middle; dominant-baseline: middle; }
+      .small { fill: #64748b; font-size: 13px; text-anchor: middle; dominant-baseline: middle; }
+      .mono { fill: #334155; font-size: 13px; font-family: "JetBrains Mono", "Noto Sans Mono", monospace; text-anchor: middle; dominant-baseline: middle; }
+      text { font-family: Inter, "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="8" y="8" width="1384" height="804" rx="20"/>
+  <text class="title" x="700" y="42">Shape 1 · SQLite: trees and control plane side by side</text>
+
+  <rect class="blue" x="55" y="285" width="220" height="120" rx="14"/>
+  <text class="head" x="165" y="322">FUSE clients</text>
+  <text class="small" x="165" y="356">ordinary POSIX IO</text>
+  <text class="small" x="165" y="380">one or many hosts</text>
+
+  <rect class="host" x="330" y="145" width="1020" height="535" rx="18"/>
+  <text class="small" x="355" y="172">one host / a few processes</text>
+
+  <rect class="green" x="365" y="235" width="400" height="155" rx="14"/>
+  <text class="head" x="565" y="275">meta-server</text>
+  <text class="label" x="565" y="310">authoritative metadata RPC</text>
+  <text class="small" x="565" y="340">optional control plane :50111</text>
+  <text class="small" x="565" y="364">SQLite is embedded in this process</text>
+
+  <rect class="green" x="365" y="535" width="400" height="95" rx="14"/>
+  <text class="head" x="565" y="570">data-server(s)</text>
+  <text class="small" x="565" y="602">file bytes and stripe members only</text>
+
+  <rect class="violet" x="850" y="145" width="500" height="535" rx="18"/>
+  <text class="head" x="1100" y="180">Local SQLite under &lt;meta-dir&gt;/meta/</text>
+
+  <rect class="box" x="885" y="220" width="430" height="150" rx="12"/>
+  <text class="head" x="1100" y="250">_control/</text>
+  <text class="mono" x="1100" y="284">api_keys.db</text>
+  <text class="mono" x="1100" y="312">web_accounts.db</text>
+  <text class="mono" x="1100" y="340">refs.db</text>
+
+  <rect class="box" x="885" y="405" width="205" height="120" rx="12"/>
+  <text class="head" x="987" y="438">alice/</text>
+  <text class="mono" x="987" y="472">alice.db</text>
+  <text class="small" x="987" y="500">view tree</text>
+
+  <rect class="box" x="1110" y="405" width="205" height="120" rx="12"/>
+  <text class="head" x="1212" y="438">team/</text>
+  <text class="mono" x="1212" y="472">team.db</text>
+  <text class="small" x="1212" y="500">view tree</text>
+
+  <rect class="amber" x="885" y="560" width="430" height="80" rx="12"/>
+  <text class="label" x="1100" y="590">views/*.layout and family definitions</text>
+  <text class="small" x="1100" y="618">same local metadata root</text>
+
+  <path class="flow-blue" d="M275 345 H365"/>
+  <text class="small" x="320" y="326">metadata</text>
+  <path class="flow-green" d="M275 370 C310 370 310 582 365 582"/>
+  <text class="small" x="318" y="520">bytes</text>
+  <path class="flow" d="M765 312 H850"/>
+  <text class="small" x="808" y="292">read/write</text>
+
+  <rect class="blue" x="55" y="715" width="1295" height="62" rx="12"/>
+  <text class="label" x="702" y="741">Startup banner: one db file per view under &lt;base&gt;/meta/</text>
+  <text class="small" x="702" y="765">Core: tree files and the control-plane files share one local SQLite layout; no external database is required.</text>
+</svg>
