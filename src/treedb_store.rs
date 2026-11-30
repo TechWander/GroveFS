@@ -36,14 +36,18 @@
 //! 只有整 inode 形状，给不了 POSIX 记录锁；`WalFetch`/`SnapFetch` 是异步副本，不是
 //! 这里要的同步提升。
 //!
-//! ## 明确接不了的东西（spike 的诚实边界，见 treedb 仓 `DESIGN.md` §5.3 / §8）
+//! ## 硬链接：已从「接不了」清单除名（引擎 v0.5.0 起有 `Op::Link`，本仓 pin v0.10.0）
 //!
-//! - **硬链接**：引擎没有 `Link` op，一个 inode 只有一条目录项路径。`link_node` 回
-//!   `EPERM`，不是"假装成功"。这条缺口占多大**面积**已实测：`posix`+`e2e` 两套矩阵
-//!   逐标签重放过来的是 36 条（基线共 37 条，唯一没搬的是要 PTY 的 tty 默认日志），
-//!   加上硬链接正反两面与本夹具自检共 49 条 = 39 OK + 10 SKIP，那 10 条全部是
-//!   硬链接，其余每一格都过（配方 `.build-bin/test_treedb_matrix.sh`，板上
-//!   `FEATURES_TREEDB=1` 走 `treedbmatrix` 那一行；结论在 treedb 仓 `DESIGN.md` §10 阶段 C 1）。
+//! - `link_node` 把它透传给引擎：一个 inode 挂第二条目录项，`nlink`/释放判定全在
+//!   引擎侧（`Op::Unlink` 的应答带 `freed`，nlink>1 时为空 = 还有人持有），接入层
+//!   不做本地引用计数。
+//!   矩阵逐标签重放过来的形状由 36 条基线 + 硬链接正反两面与本夹具自检组成，配方
+//!   `.build-bin/test_treedb_matrix.sh` 用一次真 `ln` 探测后端有没有这个 op：有就跑
+//!   13 条真断言（10 条正题 + EEXIST/ENOENT/不动 dentry 三条拒绝），没有才落 10 条
+//!   SKIP。板上 `FEATURES_TREEDB=1` 走 `treedbmatrix` 那一行。
+//!
+//! ## 其余明确接不了的东西（spike 的诚实边界，见 treedb 仓 `DESIGN.md` §5.3 / §8）
+//!
 //! - **引擎的认证与加密面已接，入口是环境变量**：`GROVEFS_TREEDB_KEY_FILE=/path` 给密钥
 //!   文件路径（与 `GROVEFS_JOIN_KEY_FILE` / `GROVEFS_ROSTER_KEY_FILE` 同规：密钥字节
 //!   永远不进 argv），设了就对每条连接跑双向握手并协商记录层（`Client::connect_auth`
@@ -1428,15 +1432,22 @@ impl MetaProvider for TreedbStore {
         Ok(info_of(&n))
     }
 
-    /// 没有 `Link` op：一个 inode 只有一条路径。回 EPERM，与 `ln` 在只读名字空间
-    /// 上失败同样可见，绝不返回「成功了但其实又建了一条 dentry」。
-    fn link_node(
-        &self,
-        _src_ino: i64,
-        _new_parent: i64,
-        _new_name: &str,
-    ) -> Result<i64, MetaError> {
-        Err(Fail::code(errno::EPERM, b"treedb has no hardlinks".to_vec()).to_meta())
+    /// `Op::Link`（引擎 v0.5.0 起）：一个 inode 的第二条目录项。`link(2)` 不改属主
+    /// 也不改任何 inode 属性，引擎侧只做 dentry 复制与 `nlink` +1；`ln` 在只读名字
+    /// 空间上的失败同样可见（`gate_write`），绝不返回「成功了但其实又建了一条
+    /// dentry」。
+    fn link_node(&self, src_ino: i64, new_parent: i64, new_name: &str) -> Result<i64, MetaError> {
+        self.gate_write().map_err(|f| f.to_meta())?;
+        let op = Op::Link {
+            view: self.vid(),
+            ino: src_ino as u64,
+            parent: new_parent as u64,
+            name: new_name.as_bytes().to_vec(),
+        };
+        self.xcall(&op)
+            .and_then(Self::want_node)
+            .map(|n| n.ino as i64)
+            .map_err(|f| f.to_meta())
     }
 
     fn unlink(&self, parent: i64, name: &str) -> Result<Option<String>, MetaError> {
