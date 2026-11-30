@@ -1836,6 +1836,26 @@ enum ViewAction {
         #[arg(long)]
         json: bool,
     },
+    /// Print ONE view's control-plane answers: kind, the base it resolves to,
+    /// the family of names resolving to the same base, the per-view key count,
+    /// live mount sessions, cache residency and the instance hosting its
+    /// schema. These are the CONTROL plane's own answers (definitions,
+    /// placement rows, the server's session table) and never a walk of the
+    /// tree, so the reply is instant on any view size. Remote only: sessions
+    /// and residency live in the meta-server's memory, and a local
+    /// `--meta-dir` process has neither to sample.
+    #[command(
+        about = "Per-view control-plane stats (requires --control-server).",
+        after_help = "EXAMPLES\n  grovefs view --control-server 127.0.0.1:50110 --api-key <admin-key> stats --view alice\n  grovefs view --control-server 127.0.0.1:50110 --api-key <admin-key> stats --view alice --json"
+    )]
+    Stats {
+        /// View to inspect.
+        #[arg(long)]
+        view: String,
+        /// Print the control plane's raw JSON instead of the field lines.
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove a view. WITHOUT `--base`: remove the view DEFINITION `--name`
     /// (derived, fork or alias — the file slot is shared). For derived/alias
     /// the underlying data is untouched; already-mounted clients keep their
@@ -5197,6 +5217,74 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
                             vbase.display()
                         )),
                     }
+                }
+                ViewAction::Stats { view, json } => {
+                    // Sessions and residency are the meta-server's live
+                    // answers; a local --meta-dir process has neither to
+                    // sample, so this op is remote-only and says so by name.
+                    let rc = remote_ctl.as_ref().ok_or_else(|| -> Box<dyn std::error::Error> {
+                        "view stats samples the control plane's live answers (sessions, \
+                         residency, placement) — pass --control-server <meta governance addr>"
+                            .into()
+                    })?;
+                    let st = rc.call("view.stats", serde_json::json!({ "view": view }))?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&st)?);
+                        return Ok(());
+                    }
+                    ui::heading(&format!(
+                        "View {} ({})",
+                        view,
+                        st.get("kind").and_then(|v| v.as_str()).unwrap_or("?")
+                    ));
+                    let s = |k: &str| st.get(k).and_then(|v| v.as_str()).unwrap_or("-").to_string();
+                    let b = |k: &str| if st.get(k).and_then(|v| v.as_bool()).unwrap_or(false) {
+                        "yes".to_string()
+                    } else {
+                        "no".to_string()
+                    };
+                    let n = |k: &str| st
+                        .get(k)
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "-".to_string());
+                    let fam = st
+                        .get("family")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .filter(|f: &String| !f.is_empty())
+                        .unwrap_or_else(|| "-".to_string());
+                    // The console reads the same pair the same way: a physical
+                    // tree wins; only when the registry says no and the files
+                    // still hold a fork's db is this a fork-only shape (the
+                    // --control-plane split).
+                    let tree = if st.get("tree").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        "physical"
+                    } else if st.get("forkTree").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        "fork-only"
+                    } else {
+                        "none of its own"
+                    };
+                    ui::kv_block(
+                        2,
+                        &[
+                            ("kind", s("kind")),
+                            ("base", s("base")),
+                            ("definition", s("definition")),
+                            ("stamp", s("stamp")),
+                            ("tree", tree.to_string()),
+                            ("family", fam),
+                            ("keys", n("keys")),
+                            ("sessions", n("sessions")),
+                            ("resident", b("resident")),
+                            ("instance", s("instance")),
+                        ],
+                    );
                 }
                 ViewAction::Alias { name, real, retire } => {
                     // Same shared implementation as the MCP `alias_view` tool
