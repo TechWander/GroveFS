@@ -2825,6 +2825,202 @@ fn a_moved_meta_dir_keeps_serving_the_rows_it_wrote() {
     cleanup(&pg, scratch.path(), &key_id);
 }
 
+/// `start_in` for a deployment that ALSO requires mount-plane API keys. The
+/// key store is opened exactly where the CLI opens it: the control plane is a
+/// PG URI here and the trees stay in local SQLite (no `--meta-store` — the
+/// ring shape), so `open_for` binds `grovefs_control.api_keys`, the same
+/// table `admin_key` mints into. Trees are always local in this shape, so
+/// unlike `start_in` there is no `trees` arm.
+fn start_keyed(name: &str, ring: &str, control: &str, key: &str, meta: String, ctl: String) -> Node {
+    let dir = tempfile::Builder::new()
+        .prefix("grovefs_shard_")
+        .tempdir()
+        .unwrap();
+    let mut srv = MetaServer::new(&meta, dir.path())
+        .with_engine_idle_secs(0)
+        .with_control_listen(Some(ctl.clone()))
+        .with_sharding(Some(ring.to_string()), Some(name.to_string()), None)
+        .with_control_plane(Some(control.to_string()))
+        .with_api_keys(
+            ApiKeyStore::open_for(dir.path(), Some(control)).expect("open the control-plane key store"),
+        );
+    let stop = srv.stop_handle();
+    let _srv = std::thread::spawn(move || {
+        let _ = srv.serve();
+    });
+    let node = Node {
+        dir,
+        meta,
+        ctl,
+        key: key.to_string(),
+        stop,
+        _srv,
+    };
+    node.wait_up();
+    node
+}
+
+/// A ring deployment that REQUIRES mount-plane API keys must authenticate
+/// mounts against the SAME credential system of record the control plane
+/// advertises — the shared `grovefs_control.api_keys` — not against each
+/// instance's own local SQLite table. This is the exact shape that used to
+/// fail end-to-end: the mount plane routed its key store by `--meta-store`
+/// (unset in a ring, so local), while control-plane mints went to PostgreSQL,
+/// so every mount died with "unknown api key id" and the two instances' local
+/// tables never agreed — not even the follow-hop re-auth on the peer was
+/// satisfiable. The mount plane now mirrors `serve()`'s control-store merge
+/// (`--control-plane` over `--meta-store`), so one mint covers every node,
+/// and revocation is one shared-table `DELETE` away from locking all of them
+/// out in the same handshake budget.
+#[test]
+fn a_ring_requiring_api_keys_authenticates_mounts_from_the_control_plane() {
+    let Some(pg) = pg_uri() else {
+        eprintln!("skipping: no PostgreSQL reachable (set GROVEFS_PG_TEST_URI)");
+        return;
+    };
+    let _turn = take_turn(&pg);
+    let tag = format!("s{}k", std::process::id());
+    let n_a = format!("{tag}k1");
+    let n_b = format!("{tag}k2");
+    let scratch = tempfile::Builder::new()
+        .prefix("grovefs_shardkeys_")
+        .tempdir()
+        .unwrap();
+    let (key, key_id) = admin_key(&pg, scratch.path(), &format!("shardtest-{tag}"));
+
+    let m1p = free_port();
+    let m2p = free_port();
+    let ring = format!("{n_a}=127.0.0.1:{m1p},{n_b}=127.0.0.1:{m2p}");
+    let m1 = start_keyed(
+        &n_a,
+        &ring,
+        &pg,
+        &key,
+        format!("127.0.0.1:{m1p}"),
+        format!("127.0.0.1:{}", free_port()),
+    );
+    let m2 = start_keyed(
+        &n_b,
+        &ring,
+        &pg,
+        &key,
+        format!("127.0.0.1:{m2p}"),
+        format!("127.0.0.1:{}", free_port()),
+    );
+
+    let va = format!("{tag}va");
+    let vb = format!("{tag}vb");
+    m1.gov()
+        .call("view.create", json!({"view": va}))
+        .expect("create va on m1");
+    m2.gov()
+        .call("view.create", json!({"view": vb}))
+        .expect("create vb on m2");
+
+    // ---- the mint authenticates on BOTH instances --------------------------
+    // The view lives on m1, but the credential was minted in the shared table:
+    // presenting it to m2 — whose LOCAL SQLite never saw this key — must open
+    // the redirected mount, because the follow-hop re-auth reads the same
+    // system of record. Before the fix this failed twice over, once locally on
+    // m2 with "unknown api key id" and once again on m1 during the redirect.
+    let ma = RemoteMeta::new_with_creds(&m1.meta, &va, "", UID, &key)
+        .expect("the mint opens its home mount");
+    let _mb = RemoteMeta::new_with_creds(&m2.meta, &va, "", UID, &key).expect(
+        "the same mint follows the redirect to m1 and re-authenticates there",
+    );
+    let ino = ma
+        .create_node(
+            ROOT_INO,
+            "shared-key",
+            false,
+            Some("k"),
+            0o0644,
+            UID,
+            GID,
+        )
+        .expect("write through the authenticated mount");
+    assert_eq!(
+        ma.getattr(ino).map(|n| n.kind),
+        Some(NodeKind::Regular),
+        "the authenticated mount did not serve the tree"
+    );
+
+    // ---- and no instance minted a second opinion locally -------------------
+    // The mount plane never fell back to a local key table, so there is no
+    // per-node table for a revocation to miss and no per-node table to drift.
+    for node in [&m1, &m2] {
+        let local = node.dir.path().join("meta/_control/api_keys.db");
+        assert!(
+            !local.exists(),
+            "{} materialized a local api_keys.db beside the shared one",
+            node.meta
+        );
+    }
+
+    // ---- a key that exists nowhere is refused, on its own terms ------------
+    let e =
+        RemoteMeta::new_with_creds(&m1.meta, &va, "", UID, "0123456789abcdef:00112233445566778899aabbccddeeff")
+            .err()
+            .expect("an unknown key opened a mount");
+    let msg = e.to_string();
+    assert!(
+        msg.contains("unknown api key id"),
+        "the refusal did not name the unknown key: {msg}"
+    );
+    one_line(&msg);
+
+    // ---- revocation, seen by both nodes at once ---------------------------
+    // One UPDATE in the shared table must lock both instances out within the
+    // same handshake budget — the property that made routing the mount plane
+    // to the control plane mandatory rather than cosmetic. Run it LAST: the
+    // same shared table backs the governance port, so a revoked admin key
+    // cannot even issue the teardown verbs below.
+    let store = ApiKeyStore::open_for(scratch.path(), Some(&pg)).expect("reopen the shared key store");
+    store.revoke(&key_id).expect("revoke the mint");
+    drop(ma);
+    drop(_mb);
+    let e = RemoteMeta::new_with_creds(&m2.meta, &vb, "", UID, &key)
+        .err()
+        .expect("a revoked key still opened m2's mount");
+    let msg = e.to_string();
+    assert!(
+        msg.contains("has been revoked"),
+        "the refusal did not say the key is revoked: {msg}"
+    );
+    one_line(&msg);
+
+    // The governance port reads the SAME table and refuses the same key —
+    // the mount plane and the control plane are one credential domain now.
+    let e = m2
+        .gov()
+        .call("view.rm_base", json!({"view": vb}))
+        .expect_err("a revoked admin key still issued governance verbs");
+    assert!(
+        e.contains("has been revoked"),
+        "the governance refusal did not say the key is revoked: {e}"
+    );
+    one_line(&e);
+
+    // Teardown needs a credential of its own, since the mint is now revoked:
+    // re-open the store and mint a fresh admin key just for the teardown, then
+    // clean up both rows — each against the instance HOLDING the tree, which
+    // `rm_base` refuses to bypass (only the process holding the tree can
+    // delete it).
+    let (tkey, tid) = admin_key(&pg, scratch.path(), &format!("shardtest-{tag}-teardown"));
+    ControlClient::new(&m1.ctl, &tkey)
+        .call("view.rm_base", json!({"view": va}))
+        .expect("teardown va at its home");
+    ControlClient::new(&m2.ctl, &tkey)
+        .call("view.rm_base", json!({"view": vb}))
+        .expect("teardown vb at its home");
+    assert!(
+        placement_rows(&pg, &ring, &n_a, &tag).is_empty(),
+        "the run left a placement row behind"
+    );
+    cleanup(&pg, scratch.path(), &key_id);
+    cleanup(&pg, scratch.path(), &tid);
+}
+
 // Closed 2026-11-29: the shard path's own `Shard::connect` (SHARD_POOL_MAX warm
 // sessions, opening cold for the rest) now HAS the exhaustion case —
 // `a_burst_above_the_warm_cap_is_served_without_growing_the_lane`. What made it

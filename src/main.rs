@@ -4638,6 +4638,12 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
             // Backend for BOTH the view trees and the control plane (view
             // definitions + api_keys): `--meta-store` > `GROVEFS_META_STORE` > SQLite.
             let store = resolve_store(store);
+            // The control plane runs its own flag > env chain (`--control-plane`
+            // > `GROVEFS_CONTROL_PLANE`), resolved EARLY — the mount-plane key
+            // store below must route by the same control plane `serve()` will,
+            // and a fleet that shards sets the env in a shared unit drop-in.
+            let control_plane =
+                control_plane.or_else(|| std::env::var("GROVEFS_CONTROL_PLANE").ok());
             // `--meta-dir` is the explicit, self-describing form of the metadata
             // root; the global `--home` is the default and loses if both are
             // given. A `GROVEFS_META_DIR` env default slots between them,
@@ -4657,10 +4663,27 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
             // use; key scopes decide which entrance each one may open. Under a PG
             // store the keys live in `grovefs_control.api_keys`, not a local file,
             // so a minted/revoked key is authoritative across every node at the URI.
+            //
+            // The MOUNT plane must authenticate against the SAME credential
+            // system of record the control plane advertises: `serve()` resolves
+            // the control store as `--control-plane` OVER `--meta-store`, and a
+            // ring deployment passes the first with NO `--meta-store` (its trees
+            // stay in local SQLite). Routing on `store` alone pinned every mount
+            // plane to its own per-instance key table while the banner above
+            // promised "api keys live there" — control-plane mints were
+            // invisible to mounts, and each instance's table was invisible to
+            // its peers, so even the follow-hop re-auth failed with
+            // "unknown api key id". This mirrors that merge; `serve()` still
+            // refuses a store-vs-control-plane mismatch outright, so the only
+            // deployments whose behaviour changes here are the broken ones.
             if require_api_key {
+                let key_store_uri = match control_plane.as_deref() {
+                    Some(cp) if grovefs::pg_store::is_pg_store(cp) => Some(cp.to_string()),
+                    _ => store.clone(),
+                };
                 srv = srv.with_api_keys(grovefs::apikeys::ApiKeyStore::open_for(
                     &meta_base,
-                    store.as_deref(),
+                    key_store_uri.as_deref(),
                 )?);
             }
             // Data-Access Capability issuance: flag > env > off, mirroring the
@@ -4794,12 +4817,12 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
             };
             srv = srv.with_control_listen(control_listen);
             // The control plane and the tree backend are two answers, and a ring
-            // needs the first to be somewhere every process can read. Env slots
-            // join the usual flag > env chain: a fleet that shards sets
-            // `GROVEFS_CONTROL_PLANE` once in a shared unit drop-in and gives each
+            // needs the first to be somewhere every process can read. The control
+            // plane's flag > env chain is resolved up top, next to the tree
+            // store's (the mount-plane key store routes by it); the ring slots
+            // still join the chain here: a fleet that shards sets
+            // `GROVEFS_SHARD_RING` once in a shared unit drop-in and gives each
             // instance its own `--shard-id` on the command line.
-            let control_plane =
-                control_plane.or_else(|| std::env::var("GROVEFS_CONTROL_PLANE").ok());
             let shard_ring = shard_ring.or_else(|| std::env::var("GROVEFS_SHARD_RING").ok());
             let shard_id = shard_id.or_else(|| std::env::var("GROVEFS_SHARD_ID").ok());
             let shard_sweep_secs = shard_sweep_secs.or_else(|| {
