@@ -3604,6 +3604,20 @@ impl Session {
     ) -> Result<Self, String> {
         let (control, keys) = match control_server.map(str::trim).filter(|s| !s.is_empty()) {
             Some(addr) => {
+                // A remote plane and a locally-opened store are mutually
+                // exclusive by construction: governance goes to the server, so
+                // there is no local store to also bind. The CLI enforces this via
+                // `refuse_local_with_remote`; the guard here keeps a direct
+                // programmatic caller from silently discarding a store URI.
+                if store_uri.map(str::trim).filter(|s| !s.is_empty()).is_some()
+                    || control_plane.map(str::trim).filter(|s| !s.is_empty()).is_some()
+                {
+                    return Err(
+                        "--control-server governs a remote meta-server; --meta-store/--control-plane \
+                         point at a local store and cannot both apply. Drop the local store flag."
+                            .to_string(),
+                    );
+                }
                 if require_key {
                     return Err(
                         "--require-api-key gates a LOCAL key store, but --control-server holds no \
@@ -3623,8 +3637,15 @@ impl Session {
                     })?;
                 // A connect-time probe fails loudly (unreachable address, a key
                 // that is not an admin credential) rather than letting every
-                // later tool call error one by one.
-                let store = crate::control_remote::RemoteControlStore::connect(addr, key)?;
+                // later tool call error one by one. The MCP process is
+                // long-lived, so its control connection is POOLED: a single
+                // `list_views` is already an N+1 over the wire, and reconnecting
+                // and re-authenticating for each op would turn one command into
+                // dozens of handshakes. The stdio loop is sequential, so a small
+                // ceiling is plenty.
+                const MCP_GOV_POOL: usize = 4;
+                let store =
+                    crate::control_remote::RemoteControlStore::connect_pooled(addr, key, MCP_GOV_POOL)?;
                 (Arc::new(store) as Arc<dyn ControlStore>, None)
             }
             None => {

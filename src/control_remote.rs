@@ -583,9 +583,26 @@ pub struct RemoteControlStore {
 impl RemoteControlStore {
     /// Connect-time probe: refuses early (with the server's own wording) when
     /// the address is unreachable or the key is not an admin key, instead of
-    /// letting every later call fail one by one.
+    /// letting every later call fail one by one. One connection per call — right
+    /// for a CLI that exits after its command.
     pub fn connect(addr: &str, key: &str) -> Result<Self, String> {
-        let ctl = ControlClient::new(addr, key);
+        Self::with_client(ControlClient::new(addr, key))
+    }
+
+    /// The pooled connect for a LONG-LIVED caller — the `grovefs mcp` process, the
+    /// web gateway. Successive governance calls reuse up to `max` control
+    /// connections instead of paying a TCP connect and an authentication per
+    /// call. This matters because a single `list_views` is already an N+1 over
+    /// the wire (one `def.list`, one `def.get` per definition, one
+    /// `physical.list`); unpooled, a store with many definitions would open that
+    /// many connections for one command. A one-shot CLI must keep using
+    /// [`Self::connect`] — it would name a socket once and exit with it.
+    pub fn connect_pooled(addr: &str, key: &str, max: usize) -> Result<Self, String> {
+        Self::with_client(ControlClient::pooled(addr, key, max))
+    }
+
+    /// The shared construction: probe `info`, freeze the two backend names.
+    fn with_client(ctl: ControlClient) -> Result<Self, String> {
         let info = ctl.call("info", json!({}))?;
         let name = info
             .get("backend")
