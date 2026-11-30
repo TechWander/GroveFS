@@ -276,7 +276,7 @@ kill "$META" "$DATA" "$MGR" 2>/dev/null || true
 | 四种视图 | `base` 是可写物理树；`derived` 是只读透镜；`alias` 是可写公开名；`fork` 是结构可写、内容只读的共享字节树。 |
 | 密钥与授权 | 铸造、列出、读取、轮换、撤销 key；支持视图绑定、只读切换、归属、备注、TTL，以及 Web 账号到基视图的授权。 |
 | 审计与可观测性 | 记录 key、MCP 和远程治理调用；支持保留策略、调用审计、容量统计和视图状态检查。 |
-| Web 管理台 | 独立 `grovefs web` 进程，五页界面：总览、视图、密钥、账号与授权、审计。 |
+| Web 管理台 | 独立 `grovefs web` 进程，五个核心管理页：总览、视图、密钥、账号与授权、审计；当前版本另有存储页。 |
 | 远程治理 | `meta-server --control-listen` 暴露管理面；运维人员使用 admin key 操作远端部署，无需接触数据库密码。 |
 | 多后端 | SQLite 零外部依赖；PostgreSQL 每视图一个 schema；treedb 为实验性独立引擎后端。 |
 | 高可用 | SQLite 支持 primary/standby、同步或异步复制以及 witness 仲裁；PostgreSQL 的元数据 HA、备份与 PITR 交给 PostgreSQL，data-server 字节仍需独立备份。 |
@@ -285,6 +285,139 @@ kill "$META" "$DATA" "$MGR" 2>/dev/null || true
 | 数据工具 | 零拷贝 import、`du` 容量统计、离线 GC、`refs rebuild`、`view stats`、`view export`/`import`、目录分页和 READDIRPLUS。 |
 | 一致性与锁 | 默认跨客户端失效推送、`flock`/`fcntl` advisory lock；需要零 TTL 和绕过页缓存时使用 `mount --no-cache`。 |
 | CLI 与 MCP | CLI 覆盖服务、挂载、视图、密钥、审计和数据工具；MCP 通过 stdio 暴露 10 个控制面工具，不挂载文件系统。 |
+
+## Web 管理台
+
+`grovefs web` 是独立进程，也是 `meta-server --control-listen` 控制面前的 HTTP 网关。它内嵌单页应用，提供总览、视图、密钥、账号与授权、审计五个核心管理页；当前版本另有“存储”页，用于查看存储引擎与容量状态。
+
+web 进程不替代 meta-server，也不直接持有数据库凭据。它持一把 `admin` scope 的控制面 key，把浏览器会话翻译为控制面可识别的 `account` / `ip`；meta-server 每次请求重读账号并执行治理 ACL。web 只做会话、CSRF、路由和能力减法，不复制治理 ACL；`gc.scan`、`gc.apply`、`refs.rebuild`、`view.rm_base`、`fork.graft` 等操作仍留在 CLI。
+
+### 请求链路
+
+![Web 管理台架构：浏览器通过 HTTP 访问独立 web 进程，web 调用 meta-server 控制面 API，再由 meta-server 读写 SQLite 或 PostgreSQL](assets/web-architecture.svg)
+
+核心：浏览器只面向 web，治理 ACL 与数据库访问仍由 meta-server 控制。 / Core: browsers face only web; meta-server retains governance ACLs and database access.
+
+### 启动与访问
+
+先为 meta-server 增加 `--control-listen 127.0.0.1:50111`，再准备内容为 `<id>:<secret>` 的 `admin` scope key 文件。控制面端口是 `50111`，不是挂载面 `50110`。
+
+```bash
+grovefs web --control-server 127.0.0.1:50111 \
+  --api-key-file /etc/grovefs/web-admin.key --listen 127.0.0.1:8787
+```
+
+预期关键输出：
+
+```text
+grovefs web: management console on http://127.0.0.1:8787/
+  control plane : 127.0.0.1:50111 (backend sqlite)
+  sign-in       : accounts of that server's web store; the first owner comes from its --admin-user flag
+  sessions      : 8h idle window, 4 worker threads
+```
+
+默认只监听回环地址。启动时会先调用控制面 `info` 探测后端与凭据，失败则不绑定端口。需要远程访问时，请使用 SSH 隧道或带 TLS 的反向代理；不要直接把明文 HTTP 管理台暴露到公网。
+
+### 界面示例
+
+![Web 管理台总览页：展示树引擎、登录账号、基视图、定义、密钥和挂载会话等治理状态](assets/screenshots/web-overview.png)
+
+核心：总览把部署、账号、视图与密钥状态集中在一页。 / Core: Overview consolidates deployment, account, view, and key state.
+
+![Web 管理台审计页：展示保留策略、治理调用筛选条件和最近审计记录](assets/screenshots/web-audit.png)
+
+核心：审计页集中查看保留策略、调用结果与失败记录。 / Core: Audit centralizes retention policy, call results, and failures.
+
+### 主要操作场景
+
+- **创建与检查视图**：创建基视图、派生视图、别名和 fork，并查看定义与挂载状态。
+- **铸造与轮换密钥**：为账号或视图签发 key，设置只读、归属、备注和 TTL，并支持轮换与撤销。
+- **管理账号与授权**：创建 Web 账号，把账号授权到基视图，并调整角色与权限。
+- **查看审计日志**：按账号、key、操作、视图和结果筛选控制面调用，设置保留窗口。
+- **观察存储状态**：在存储页查看树引擎、容量和部署后端信息。
+
+## MCP 智能体接口
+
+`grovefs mcp` 是 MCP 客户端按需启动的 stdio 子进程，不是常驻服务，也不监听端口。它使用换行分隔的 JSON-RPC 2.0，默认协商 MCP `2025-06-18`，并兼容 `2025-03-26` 与 `2024-11-05`；常用方法面包括 `initialize`、`ping`、`tools/list`、`tools/call`，以及 resources、prompts、completion、logging 和通知。
+
+MCP 固定暴露 10 个控制面工具，只操作视图定义与元数据，不挂载文件系统，也不读写对象字节。元数据后端可以是本地 SQLite、PostgreSQL；在 `--features treedb` 构建下也可以直接使用 treedb URI。
+
+### 调用链路
+
+![MCP 架构：AI 客户端启动 grovefs mcp 子进程，通过 stdin/stdout 交换 JSON-RPC，进程调用共用库函数并读写元数据后端](assets/mcp-flow.svg)
+
+核心：客户端拥有 MCP 子进程，工具调用最终复用 CLI 的库函数与元数据契约。 / Core: the client owns the MCP child process, whose tools reuse the CLI library contract and metadata store.
+
+### 工具清单
+
+以下名称与顺序和 `tools/list` 一致：
+
+| # | Tool | 用途 | 必需参数 |
+| --- | --- | --- | --- |
+| 1 | `list_views` | 列出物理视图与治理定义 | 无 |
+| 2 | `define_derived_view` | 创建或替换只读派生视图 | `name`, `base`, `rules` |
+| 3 | `alias_view` | 创建或替换物理视图的纯别名 | `name`, `real` |
+| 4 | `fork_view` | 从基视图创建独立元数据 fork | `name`, `base` |
+| 5 | `graft_view` | 将筛选后的子树 graft 到目标视图 | `name`, `map` |
+| 6 | `remove_view` | 删除派生、别名或 fork 定义 | `name` |
+| 7 | `preview_rules` | 预检规则语法 | `rules` |
+| 8 | `validate_definition` | 发布前执行完整 dry-run | `name`, `base`, `rules` |
+| 9 | `list_view_tree` | 渲染挂载视角的目录列表 | 无 |
+| 10 | `get_view` | 读取单个视图的完整定义 | `name` |
+
+### 最小客户端配置
+
+```json
+{
+  "mcpServers": {
+    "grovefs": {
+      "command": "grovefs",
+      "args": ["mcp", "--meta-dir", "/data/grovefs"]
+    }
+  }
+}
+```
+
+将 `/data/grovefs` 替换为控制面元数据目录，并确保客户端能找到 `grovefs` 可执行文件。
+
+### 一次工具调用
+
+请求：
+
+```json
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_views","arguments":{}}}
+```
+
+空元数据目录上的响应：
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\n  \"backend\": \"sqlite\",\n  \"defined\": [],\n  \"physical\": [],\n  \"store\": \"/data/grovefs (local files)\"\n}"
+      }
+    ],
+    "structuredContent": {
+      "backend": "sqlite",
+      "defined": [],
+      "physical": [],
+      "store": "/data/grovefs (local files)"
+    }
+  }
+}
+```
+
+治理拒绝通常放在 `result.isError` 中，并沿用 CLI 的拒绝文案；JSON-RPC `error` 层只描述协议错误。
+
+### 与 CLI 的关系和鉴权
+
+**一个契约、两个入口**：`grovefs mcp` 与 `grovefs view` 子命令共用 `grovefs::mcp` 库函数、参数校验和拒绝文案，因此 Agent 工具面不会与 CLI 治理语义漂移。
+
+可用 `grovefs mcp --require-api-key` 开启可选鉴权门。客户端在 `initialize.params` 中传入 `apiKey: "<id>:<secret>"`，或由运维方在子进程环境中设置 `GROVEFS_MCP_API_KEY`。未鉴权时，`initialize` 与 `ping` 仍开放，`tools/list`、`tools/call` 等状态方法会被拒绝；每次工具调用都会落审计。
 
 ## 部署指南
 

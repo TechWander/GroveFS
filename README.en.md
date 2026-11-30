@@ -276,7 +276,7 @@ This is an unauthenticated loopback demo. Before exposing the services, enable a
 | Four view types | `base` is a writable physical tree; `derived` is a read-only lens; `alias` is a writable public name; `fork` is a byte-sharing tree with writable structure and read-only content. |
 | Keys and grants | Mint, list, read, rotate, and revoke keys with view binding, read-only mode, owner, note, TTL, and web-account delegation to base views. |
 | Audit and observability | Record key, MCP, and remote-governance calls; support retention policies, call audits, capacity reports, and view-state inspection. |
-| Web console | A standalone `grovefs web` process with five pages: overview, views, keys, accounts and grants, and audit. |
+| Web console | A standalone `grovefs web` process with five core pages: overview, views, keys, accounts and grants, and audit; the current build also has a Storage page. |
 | Remote governance | `meta-server --control-listen` exposes the management plane; operators use an admin key without database credentials. |
 | Multiple backends | SQLite needs no external database, PostgreSQL uses one schema per view, and treedb is an experimental standalone engine backend. |
 | High availability | SQLite supports primary/standby, sync or async replication, and witness arbitration; PostgreSQL handles metadata HA, backups, and PITR, while data-server bytes still need independent backups. |
@@ -285,6 +285,139 @@ This is an unauthenticated loopback demo. Before exposing the services, enable a
 | Data tooling | Zero-copy import, `du` capacity reports, offline GC, `refs rebuild`, `view stats`, `view export`/`import`, directory pagination, and READDIRPLUS. |
 | Consistency and locks | Cross-client invalidation and `flock`/`fcntl` advisory locks by default; use `mount --no-cache` for zero TTL and page-cache bypass. |
 | CLI and MCP | The CLI covers services, mounts, views, keys, audit, and data tools; MCP exposes 10 control-plane tools over stdio without mounting a filesystem. |
+
+## Web management console
+
+`grovefs web` is a standalone process and an HTTP gateway in front of the `meta-server --control-listen` control plane. It embeds a single-page application with five core management pages: Overview, Views, Keys, Accounts and Grants, and Audit. The current build also includes a Storage page for engine and capacity status.
+
+The web process does not replace meta-server and does not hold database credentials. It keeps one `admin`-scope control-plane key and translates browser sessions into the `account` / `ip` fields understood by the control plane. meta-server re-reads the account on every request and enforces governance ACLs. web handles sessions, CSRF, routing, and capability subtraction only; it does not duplicate governance ACLs. Operations such as `gc.scan`, `gc.apply`, `refs.rebuild`, `view.rm_base`, and `fork.graft` remain in the CLI.
+
+### Request path
+
+![Web console architecture: a browser reaches the standalone web process over HTTP, web calls the meta-server control-plane API, and meta-server reads or writes SQLite or PostgreSQL](assets/web-architecture.svg)
+
+核心：浏览器只面向 web，治理 ACL 与数据库访问仍由 meta-server 控制。 / Core: browsers face only web; meta-server retains governance ACLs and database access.
+
+### Start and access
+
+Add `--control-listen 127.0.0.1:50111` to meta-server, then prepare an `admin`-scope key file containing `<id>:<secret>`. The control-plane port is `50111`, not the mount-plane port `50110`.
+
+```bash
+grovefs web --control-server 127.0.0.1:50111 \
+  --api-key-file /etc/grovefs/web-admin.key --listen 127.0.0.1:8787
+```
+
+Expected key output:
+
+```text
+grovefs web: management console on http://127.0.0.1:8787/
+  control plane : 127.0.0.1:50111 (backend sqlite)
+  sign-in       : accounts of that server's web store; the first owner comes from its --admin-user flag
+  sessions      : 8h idle window, 4 worker threads
+```
+
+The default bind address is loopback-only. At startup, web calls the control-plane `info` method to probe the backend and credentials; it does not bind the port if that probe fails. For remote access, use an SSH tunnel or a TLS reverse proxy rather than exposing plain HTTP directly to the Internet.
+
+### Interface examples
+
+![Web console Overview page showing the tree engine, signed-in account, base views, definitions, keys, and mount sessions](assets/screenshots/web-overview.png)
+
+核心：总览把部署、账号、视图与密钥状态集中在一页。 / Core: Overview consolidates deployment, account, view, and key state.
+
+![Web console Audit page showing the retention policy, governance-call filters, and recent audit records](assets/screenshots/web-audit.png)
+
+核心：审计页集中查看保留策略、调用结果与失败记录。 / Core: Audit centralizes retention policy, call results, and failures.
+
+### Common operations
+
+- **Create and inspect views**: create base, derived, alias, and fork views, then inspect definitions and mount state.
+- **Mint and rotate keys**: issue keys for accounts or views with read-only mode, owner, note, and TTL; rotate or revoke them when needed.
+- **Manage accounts and grants**: create web accounts, grant them access to base views, and adjust roles and permissions.
+- **Inspect audit logs**: filter control-plane calls by account, key, operation, view, and result, and configure the retention window.
+- **Observe storage**: use the Storage page to inspect the tree engine, capacity, and deployment backend.
+
+## MCP agent interface
+
+`grovefs mcp` is a stdio child process started on demand by an MCP client, not a resident service, and it does not listen on a port. It uses newline-delimited JSON-RPC 2.0, negotiates MCP `2025-06-18` by default, and accepts `2025-03-26` and `2024-11-05`. Common methods include `initialize`, `ping`, `tools/list`, and `tools/call`, plus resources, prompts, completion, logging, and notifications.
+
+MCP exposes exactly 10 control-plane tools. They operate on view definitions and metadata only: no filesystem is mounted and no object bytes are read or written. The metadata backend can be local SQLite or PostgreSQL; a `--features treedb` build can also consume a treedb URI directly.
+
+### Call path
+
+![MCP architecture: an AI client starts the grovefs mcp child process, exchanges JSON-RPC over stdin/stdout, and the process calls shared library functions to read or write the metadata backend](assets/mcp-flow.svg)
+
+核心：客户端拥有 MCP 子进程，工具调用最终复用 CLI 的库函数与元数据契约。 / Core: the client owns the MCP child process, whose tools reuse the CLI library contract and metadata store.
+
+### Tool list
+
+The names and order below match `tools/list`:
+
+| # | Tool | Purpose | Required arguments |
+| --- | --- | --- | --- |
+| 1 | `list_views` | List physical views and governed definitions | None |
+| 2 | `define_derived_view` | Create or replace a read-only derived view | `name`, `base`, `rules` |
+| 3 | `alias_view` | Create or replace a pure alias for a physical view | `name`, `real` |
+| 4 | `fork_view` | Create an independent metadata fork from a base view | `name`, `base` |
+| 5 | `graft_view` | Graft a curated subtree into a destination view | `name`, `map` |
+| 6 | `remove_view` | Remove a derived, alias, or fork definition | `name` |
+| 7 | `preview_rules` | Preflight rule syntax | `rules` |
+| 8 | `validate_definition` | Run the full pre-publish dry run | `name`, `base`, `rules` |
+| 9 | `list_view_tree` | Render the directory listing seen by a mount | None |
+| 10 | `get_view` | Read the complete definition of one view | `name` |
+
+### Minimal client configuration
+
+```json
+{
+  "mcpServers": {
+    "grovefs": {
+      "command": "grovefs",
+      "args": ["mcp", "--meta-dir", "/data/grovefs"]
+    }
+  }
+}
+```
+
+Replace `/data/grovefs` with the control-plane metadata directory and make sure the client can find the `grovefs` executable.
+
+### One tool call
+
+Request:
+
+```json
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_views","arguments":{}}}
+```
+
+Response against an empty metadata directory:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\n  \"backend\": \"sqlite\",\n  \"defined\": [],\n  \"physical\": [],\n  \"store\": \"/data/grovefs (local files)\"\n}"
+      }
+    ],
+    "structuredContent": {
+      "backend": "sqlite",
+      "defined": [],
+      "physical": [],
+      "store": "/data/grovefs (local files)"
+    }
+  }
+}
+```
+
+Governance refusals normally appear inside `result.isError` with the CLI's verbatim refusal text; the JSON-RPC `error` layer describes protocol errors only.
+
+### CLI relationship and authentication
+
+**One contract, two entrances**: `grovefs mcp` and the `grovefs view` subcommands share the `grovefs::mcp` library functions, argument validation, and refusal text, so the agent tool surface cannot drift from CLI governance semantics.
+
+Use `grovefs mcp --require-api-key` to enable the optional authentication gate. The client can pass `apiKey: "<id>:<secret>"` in `initialize.params`, or the operator can set `GROVEFS_MCP_API_KEY` in the child-process environment. Without authentication, `initialize` and `ping` remain open, while stateful methods such as `tools/list` and `tools/call` are rejected. Every tool call is audited.
 
 ## Deployment guide
 

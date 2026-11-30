@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" role="img" aria-labelledby="title desc">
+  <title id="title">GroveFS Web 管理台请求链路</title>
+  <desc id="desc">浏览器通过 HTTP 访问独立的 grovefs web 进程；web 进程使用管理密钥调用 meta-server 控制面 API；meta-server 执行账号与 ACL 校验，并读写 SQLite 或 PostgreSQL 元数据后端。</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
+    </marker>
+    <marker id="arrowBlue" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrowGreen" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#059669"/>
+    </marker>
+    <marker id="arrowAmber" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#d97706"/>
+    </marker>
+    <style>
+      .bg { fill: #ffffff; stroke: #e2e8f0; }
+      .box { fill: #f8fafc; stroke: #94a3b8; stroke-width: 1.5; }
+      .box-blue { fill: #eff6ff; stroke: #2563eb; stroke-width: 1.5; }
+      .box-green { fill: #ecfdf5; stroke: #059669; stroke-width: 1.5; }
+      .box-amber { fill: #fffbeb; stroke: #d97706; stroke-width: 1.5; }
+      .box-purple { fill: #f5f3ff; stroke: #7c3aed; stroke-width: 1.5; }
+      .flow { fill: none; stroke: #475569; stroke-width: 2; marker-end: url(#arrow); }
+      .flow-blue { fill: none; stroke: #2563eb; stroke-width: 2; marker-end: url(#arrowBlue); }
+      .flow-green { fill: none; stroke: #059669; stroke-width: 2; marker-end: url(#arrowGreen); }
+      .flow-amber { fill: none; stroke: #d97706; stroke-width: 2; marker-end: url(#arrowAmber); }
+      .title { fill: #0f172a; font-size: 22px; font-weight: 700; text-anchor: middle; dominant-baseline: middle; }
+      .node { fill: #0f172a; font-size: 19px; font-weight: 700; text-anchor: middle; dominant-baseline: middle; }
+      .label { fill: #334155; font-size: 14px; text-anchor: middle; dominant-baseline: middle; }
+      .step { fill: #0f172a; font-size: 14px; font-weight: 600; text-anchor: middle; dominant-baseline: middle; }
+      .note { fill: #475569; font-size: 14px; text-anchor: middle; dominant-baseline: middle; }
+      text { font-family: Inter, "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="8" y="8" width="1264" height="704" rx="20"/>
+  <text class="title" x="640" y="42">Web 管理台：浏览器 → 独立网关 → meta-server 控制面 → 元数据后端</text>
+
+  <rect class="box-blue" x="50" y="235" width="220" height="170" rx="14"/>
+  <text class="node" x="160" y="270">浏览器客户端</text>
+  <text class="label" x="160" y="305">SPA / 登录会话</text>
+  <text class="label" x="160" y="333">CSRF token</text>
+  <text class="label" x="160" y="361">五个核心管理页</text>
+
+  <rect class="box-purple" x="360" y="210" width="270" height="220" rx="14"/>
+  <text class="node" x="495" y="245">grovefs web</text>
+  <text class="label" x="495" y="280">独立进程 / HTTP 网关</text>
+  <text class="label" x="495" y="308">内嵌 SPA 与静态资源</text>
+  <text class="label" x="495" y="336">会话、CSRF、路由策略</text>
+  <text class="label" x="495" y="364">持一把 admin-scope key</text>
+  <text class="label" x="495" y="392">不直接连接数据库</text>
+
+  <rect class="box-green" x="720" y="210" width="270" height="220" rx="14"/>
+  <text class="node" x="855" y="245">meta-server</text>
+  <text class="label" x="855" y="280">--control-listen</text>
+  <text class="label" x="855" y="308">控制面 API</text>
+  <text class="label" x="855" y="336">账号重读 + ACL 校验</text>
+  <text class="label" x="855" y="364">审计与元数据事务</text>
+  <text class="label" x="855" y="392">权威治理边界</text>
+
+  <rect class="box-amber" x="1060" y="210" width="180" height="220" rx="14"/>
+  <text class="node" x="1150" y="245">元数据后端</text>
+  <rect class="box" x="1080" y="270" width="140" height="55" rx="9"/>
+  <text class="label" x="1150" y="298">SQLite 文件</text>
+  <rect class="box" x="1080" y="345" width="140" height="55" rx="9"/>
+  <text class="label" x="1150" y="373">PostgreSQL</text>
+
+  <path class="flow-blue" d="M270 300 H360"/>
+  <text class="step" x="315" y="280">1. HTTP</text>
+  <path class="flow" d="M630 320 H720"/>
+  <text class="step" x="675" y="300">2. 控制面 API</text>
+  <path class="flow-green" d="M990 340 H1060"/>
+  <text class="step" x="1025" y="320">3. 读写</text>
+
+  <text class="note" x="640" y="500">浏览器只面向 web；web 把会话翻译为控制面可识别的 account / ip，再由 meta-server 执行同一套治理 ACL。</text>
+  <text class="note" x="640" y="532">启动时 web 先调用 info 探测控制面与凭据；探测失败不会绑定监听端口。</text>
+  <text class="note" x="640" y="580">安全边界：数据库凭据不进入浏览器，也不由 web 单独持有；远程访问应使用 SSH 隧道或 TLS 反向代理。</text>
+</svg>
