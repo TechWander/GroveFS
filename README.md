@@ -96,7 +96,7 @@ PG 基础控制面的 6 张表是 `api_keys`、`mcp_calls`、`view_defs`、`web_
 
 > **形态 6 的事实边界。** “多 meta-server + treedb + 各自本地 SQLite 控制面”不是当前支持形状。`--shard-ring` 要求所有实例读取同一张 PostgreSQL 放置表，因此 treedb 分片也必须额外提供 `--control-plane postgres://…`；treedb 只改变视图树落点，不改变控制面约束。
 
-> **`grovefs mcp` 对六形态的覆盖。** 形态 1、2、3、5、6 均可对称用 `grovefs mcp`（分别落进 `FileControlStore`/`PgControlStore`/`TreedbControlStore`；形态 6 的 treedb 引擎树 + 共享 PG 控制面由 `TreedbControlStore` 加 `--control-plane postgres://…` 折叠——定义面走共享 PG、树面走引擎，与 `meta-server --control-plane` 同语义）。只有形态 4——树摊在各节点本地 SQLite、必须靠 `--shard-ring` 跨进程路由才看得全——没有一份单一 store 供 MCP 去接，其治理入口是 meta-server 的远程控制面（`--control-server`）。逐形态启动式、PG 跨实例并集读树与 treedb 引擎多实例 vs 分片环的边界见 `docs/mcp_treedb.md` §6。
+> **`grovefs mcp` 对六形态的覆盖。** 形态 1、2、3、5、6 均可对称用 `grovefs mcp`（分别落进 `FileControlStore`/`PgControlStore`/`TreedbControlStore`；形态 6 的 treedb 引擎树 + 共享 PG 控制面由 `TreedbControlStore` 加 `--control-plane postgres://…` 折叠——定义面走共享 PG、树面走引擎，与 `meta-server --control-plane` 同语义）。形态 4——树摊在各节点本地 SQLite、必须靠 `--shard-ring` 跨进程路由才看得全——改用 `grovefs mcp --control-server host:port --api-key …` 挂到任一台 ring 成员的控制口，十工具里九个经服务端治理整环，只有要在本机开树的 `list_view_tree` 回落到 mount/du。逐形态启动式、PG 跨实例并集读树与 treedb 引擎多实例 vs 分片环的边界见 `docs/mcp_treedb.md` §6。
 
 #### 形态 1：SQLite 单机/分布式
 

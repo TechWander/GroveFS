@@ -1111,6 +1111,21 @@ USAGE EXAMPLES
         /// command's `--control-server`).
         #[arg(long = "control-plane", value_name = "URI")]
         control_plane: Option<String>,
+        /// Govern a REMOTE meta-server's control plane instead of a local store:
+        /// the `HOST:PORT` of a `meta-server --control-listen HOST:PORT`. This is
+        /// the entrance onto deployment shape 4 (a meta-server ring whose view
+        /// trees live on each node's own SQLite disk) — the server sees the whole
+        /// ring, a single stdio `grovefs mcp` process cannot. Every governance
+        /// tool call travels to that server, which authenticates `--api-key` and
+        /// writes the call audit itself. Cannot be combined with
+        /// `--meta-dir`/`--meta-store`/`--control-plane` (the server owns the
+        /// store) or with `--require-api-key` (the admin key is the credential).
+        #[arg(long = "control-server", value_name = "HOST:PORT")]
+        control_server: Option<String>,
+        /// The `admin`-scope account key (`<id>:<secret>`) for --control-server.
+        /// Falls back to `GROVEFS_CONTROL_KEY`, then `GROVEFS_API_KEY`.
+        #[arg(long = "api-key", value_name = "ID:SECRET")]
+        control_key: Option<String>,
     },
     /// Manage the MCP server's API keys and read its call-audit log.
     ///
@@ -5920,6 +5935,8 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
             require_api_key,
             store,
             control_plane,
+            control_server,
+            control_key,
         } => {
             // The agent entrance onto the same governance API: an MCP client
             // spawns this over stdio; EOF on stdin shuts it down. Control
@@ -5932,19 +5949,48 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
             // resolves the view TREES from the engine — the same split a
             // `meta-server --meta-store treedb://…` runs (see
             // [`grovefs::mcp::TreedbControlStore`]); unset governs the local SQLite.
-            let store = resolve_store(store);
-            // Without the `treedb` feature there is no engine client to speak
-            // to, so keep the refuse-not-downgrade guard; `control_store_for`
-            // would otherwise reject the URI with the generic unknown-scheme
-            // message. A treedb build routes it to the store above instead.
-            #[cfg(not(feature = "treedb"))]
-            refuse_treedb_store(store.as_deref(), "grovefs mcp")?;
-            grovefs::mcp::serve(
-                db_path.unwrap_or_else(|| base.clone()),
-                store.as_deref(),
-                control_plane.as_deref(),
-                require_api_key,
-            )?;
+            // A `--control-server HOST:PORT` instead governs a meta-server's control
+            // port over the wire (deployment shape 4 — a ring whose trees live on
+            // each node's own disk, unreachable from one stdio process).
+            match control_server.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(addr) => {
+                    refuse_local_with_remote(addr, &db_path, &store)?;
+                    if control_plane.is_some() {
+                        return Err(
+                            "--control-server cannot be combined with --control-plane: the remote \
+                             meta-server already owns its control plane (definitions, keys, audit); \
+                             a local URI would describe a store this process never governs."
+                                .into(),
+                        );
+                    }
+                    let key = resolve_control_key(control_key);
+                    grovefs::mcp::serve(
+                        base.clone(),
+                        None,
+                        None,
+                        Some(addr),
+                        key.as_deref(),
+                        require_api_key,
+                    )?;
+                }
+                None => {
+                    let store = resolve_store(store);
+                    // Without the `treedb` feature there is no engine client to speak
+                    // to, so keep the refuse-not-downgrade guard; `control_store_for`
+                    // would otherwise reject the URI with the generic unknown-scheme
+                    // message. A treedb build routes it to the store above instead.
+                    #[cfg(not(feature = "treedb"))]
+                    refuse_treedb_store(store.as_deref(), "grovefs mcp")?;
+                    grovefs::mcp::serve(
+                        db_path.unwrap_or_else(|| base.clone()),
+                        store.as_deref(),
+                        control_plane.as_deref(),
+                        None,
+                        None,
+                        require_api_key,
+                    )?;
+                }
+            }
         }
         Cmd::Apikey {
             db_path,

@@ -196,21 +196,23 @@ key 与定义还在本地库里（同 `docs.html` §14.9 的告警②）。用 M
 
 README 的六形态表按「视图树落点 × 控制面落点 × 服务端拓扑」切分。MCP 入口
 的可用面由一个硬事实决定：`grovefs mcp` 有 `--meta-dir` / `--meta-store`
-/ `--require-api-key` 三个基础旗标，外加一个只服务 treedb 档的
-`--control-plane`，但**没有 `--shard-ring`**（`serve()` 接
-`(base, store_uri, control_plane, require_key)`）。所以一次 MCP 进程落进
-`FileControlStore` / `PgControlStore` / `TreedbControlStore` 三者之一；
+/ `--require-api-key` 三个基础旗标，外加只服务 treedb 档的 `--control-plane`
+与把治理请求发到远端 meta-server 控制口的 `--control-server` / `--api-key`，
+但**没有 `--shard-ring`**（`serve()` 接
+`(base, store_uri, control_plane, control_server, control_key, require_key)`）。
+给定 `--control-server` 时一次 MCP 进程落进 `RemoteControlStore`（本文 §6.2）；
+否则落进 `FileControlStore` / `PgControlStore` / `TreedbControlStore` 三者之一。
 `TreedbControlStore` 的定义/密钥半可以本地、也可以经 `--control-plane`
 指向共享 PG——这正好覆盖了「控制面在 PG、树在 treedb 引擎」这一种拆分
-（形态 6）。除此之外，MCP 不能把两份任意存储自由拼接：树在各节点本地
-SQLite 的环（形态 4）需要跨进程路由，仍只能走远程控制面。
+（形态 6）。树在各节点本地 SQLite 的环（形态 4）单进程够不着，经
+`--control-server` 让服务端替它看全整环即可治理。
 
 | # | 形态 | MCP 启动式 | 落进哪个 store | 十工具覆盖 |
 |---|---|---|---|---|
 | 1 | SQLite 单机/同机多进程 | `mcp --meta-dir D` | FileControlStore（sqlite/sqlite） | 完整，树= `D/meta/V/V.db`，定义/密钥同根 |
 | 2 | PG 单实例 | `mcp --meta-store postgres://…/db` | PgControlStore（postgres/postgres） | 完整，定义/密钥/审计进 `grovefs_control`，树= `grovefs_v_<hex>` schema |
 | 3 | treedb 单 meta-server | `mcp --meta-dir D --meta-store treedb://a[,b]` | TreedbControlStore（sqlite/treedb） | 完整，本文 §1–§4 |
-| 4 | 多 meta-server 分片（SQLite 树 + 共享 PG 控制面） | —— 无单条 MCP 启动式能同时绑定两半 | — | **不能经 MCP 治理**，见 §6.2 |
+| 4 | 多 meta-server 分片（SQLite 树 + 共享 PG 控制面） | `mcp --control-server host:port --api-key …` | RemoteControlStore（每个请求发到某台 ring 成员的 `--control-listen`） | 9/10，`list_view_tree` 除外（树在服务端盘上，非本地树开），见 §6.2 |
 | 5 | 多 meta-server 分片（同一 PG 内多 schema） | `mcp --meta-store postgres://…/db` | PgControlStore（postgres/postgres） | 完整，等价形态 2，见 §6.3 |
 | 6 | 多 meta-server 分片（treedb 引擎 + 共享 PG 控制面） | `mcp --meta-dir D --meta-store treedb://a[,b] --control-plane postgres://…` | TreedbControlStore（postgres/treedb：定义面走共享 PG、树面走引擎） | 完整，见 §6.4 |
 
@@ -224,29 +226,39 @@ SQLite 的环（形态 4）需要跨进程路由，仍只能走远程控制面�
   `meta-server` **进程**按放置表把视图的家分到彼此，并要求所有人读同一张
   PostgreSQL 放置表。这一轴是挂载面的路由概念，**MCP 不参与**：它没有
   `--shard-ring`。但治理不依赖路由——形态 6 的控制面可经 `--control-plane`
-  指到那份共享 PG（见 §6.4），形态 4 因树在各节点本地磁盘仍需远程控制面。
+  指到那份共享 PG（见 §6.4），形态 4 的树在各节点本地磁盘、单进程够不
+  着，改经 `--control-server` 让服务端看全整环（见 §6.2）。
 
-### 6.2 形态 4：SQLite 树分布在环上，MCP 接不上
+### 6.2 形态 4：SQLite 树分布在环上，经 `--control-server` 治理
 
 环里每台 meta-server 用 `--meta-dir <本机>` 存自己的树、用
-`--control-plane postgres://…` 把定义/密钥/放置表放共享 PG。MCP 两个方向都
-不对齐：
+`--control-plane postgres://…` 把定义/密钥/放置表放共享 PG。给 MCP 硬套本地
+旗标两个方向都不对齐：
 
-- 给 `mcp --meta-dir <本机>`：只看得见**这一台**的本地树，且读的是本机
+- `mcp --meta-dir <本机>`：只看得见**这一台**的本地树，且读的是本机
   `.layout`——环真正在看的共享 PG 定义它一概不碰，治理结果服务端与其他节点
   永不可见（正是 README 反复警告的「改了不生效」）。
-- 给 `mcp --meta-store postgres://…`（指环的控制面库）：`PgControlStore`
+- `mcp --meta-store postgres://…`（指环的控制面库）：`PgControlStore`
   的 `tree_backend()` 恒为 `postgres`，于是 `list_physical` 去库里找
   `grovefs_v_%` schema——而形态 4 的树在各节点本地 SQLite，库里没有
   schema，`physical` 直接空。
 
-**正确入口**是远程治理，不是 MCP：
+**正确入口**是把整个 MCP 会话经 `--control-server` 挂到任一台 ring 成员的
+`meta-server --control-listen`。此时 `grovefs mcp` 不再本地开库，而是把每个
+治理工具调用发到那台 server——它看得到整环（环内路由由 server 做，`serve()`
+里不出现 `--shard-ring`），且**自己写审计**，所以没有本地密钥库可门，
+`--require-api-key` 与之互斥（当场拒），凭据就是 `--api-key` 那把 admin key：
 
 ```bash
-# 任选一台 ring 成员的控制口，视图动作经它路由到 home 节点
-grovefs view --control-server 10.0.0.1:50111 --api-key "$ADMIN_KEY" list
-# 十工具那套 MCP 面在形态 4 没有等价单机启动式，勿用 --meta-dir/--meta-store 硬凑
+# 任选一台 ring 成员的控制口，十工具经它治理整环
+grovefs mcp --control-server 10.0.0.1:50111 --api-key "$ADMIN_KEY"
+# 与 --meta-dir/--meta-store/--control-plane 互斥：那份 store 归 server 所有
 ```
+
+唯一例外是 `list_view_tree`：它要在**本机**只读打开一棵树遍历元数据，而形态 4
+的树在别人盘上，`RemoteControlStore::open_ro_view` 按既有契约诚实拒绝并指向
+`grovefs mount --manager …` / `grovefs du --meta-server …`——其余九个工具（含
+`get_view`、`validate_definition`）都只走 def/physical 控制面 op，正常可用。
 
 ### 6.3 形态 5：同一 PG 内的环，MCP 等价形态 2（完整）
 
@@ -306,9 +318,11 @@ grovefs mcp --meta-dir /data/fdb/treedb/ctrl \
 场拒（那份 PG 首实例本就由其自身充当控制面，再起第二个会把 `grovefs_control`
 劈到两库）；与本地 SQLite 树（形态 4）同时给也拒，转 §6.2 的远程控制面。
 
-一句话口径：**MCP 是把「一份 store」暴露给智能体的本地入口**。控制面与树分处
+一句话口径：**MCP 是把「一份 store」暴露给智能体的入口**。控制面与树分处
 两套存储、但树本身可被一台进程看全的形态（6：共享 PG 控制面 + 共享 treedb 引
-擎），`--control-plane` 已能在一份 store 里折叠，MCP 原生支持。只有把树摊在各
+擎），`--control-plane` 已能在一份 store 里折叠，MCP 原生支持。把树摊在各
 节点本地磁盘、必须靠 `--shard-ring`/`meta_placement` 跨进程路由才看得全的形态
-（4），其治理入口才是 meta-server 的远程控制面（`--control-server`）——那里不是
-拒启，而是这台 stdio 进程本就够不着别人的盘。形态 1、2、3、5、6 均可对称用 MCP。
+（4），MCP 经 `--control-server` 挂到那台 ring 成员的 `--control-listen`，让
+服务端替它看全整环——只有 `list_view_tree` 这种要本机开树的工具回落到
+mount/du。六种形态均可用 MCP 治理，区别只在「本地开一份 store」还是「经
+远程控制面」。形态 1、2、3、5、6 对称用本地 store，形态 4 用 `--control-server`。

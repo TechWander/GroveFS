@@ -3584,19 +3584,60 @@ impl Session {
     /// authenticate or log. When `require_key` is set and
     /// `GROVEFS_MCP_API_KEY` is exported, the whole server is pre-authenticated
     /// (for MCP clients that cannot customize the `initialize` handshake).
+    ///
+    /// A `control_server` (`--control-server HOST:PORT` + `control_key`, the
+    /// admin account key) governs a meta-server's control port over the wire
+    /// instead of opening a store here. That is the only way to reach a shape
+    /// whose view trees live on another process's disk (deployment shape 4, a
+    /// meta-server ring over local SQLite): the server sees the whole ring, one
+    /// stdio process cannot. Every governance op then travels to the server,
+    /// which authenticates the admin key and writes the audit row ITSELF, so
+    /// there is no local key store to gate against and `require_key` is refused
+    /// by name rather than silently ignored.
     pub fn new(
         default_db: PathBuf,
         store_uri: Option<&str>,
         control_plane: Option<&str>,
+        control_server: Option<&str>,
+        control_key: Option<&str>,
         require_key: bool,
     ) -> Result<Self, String> {
-        let control = control_store_for_mcp(&default_db, store_uri, control_plane)?;
-        // Keys and the call audit follow the CONTROL plane, not the tree plane: a
-        // `--control-plane postgres://…` binds them to the shared `grovefs_control`
-        // schema (shape 6), exactly as a meta-server's `ctl_uri` precedence names
-        // the system of record. Without it they follow `--meta-store` as before.
-        let key_uri = control_plane.filter(|s| !s.trim().is_empty()).or(store_uri);
-        let keys = ApiKeyStore::open_for(&default_db, key_uri).ok();
+        let (control, keys) = match control_server.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(addr) => {
+                if require_key {
+                    return Err(
+                        "--require-api-key gates a LOCAL key store, but --control-server holds no \
+                         keys here: every call is authenticated by the admin key this process was \
+                         given and audited by the meta-server itself. Drop --require-api-key."
+                            .to_string(),
+                    );
+                }
+                let key = control_key
+                    .map(str::trim)
+                    .filter(|k| !k.is_empty())
+                    .ok_or_else(|| {
+                        format!(
+                            "--control-server {addr} needs the admin account key: --api-key \
+                             ID:SECRET (or GROVEFS_CONTROL_KEY / GROVEFS_API_KEY)"
+                        )
+                    })?;
+                // A connect-time probe fails loudly (unreachable address, a key
+                // that is not an admin credential) rather than letting every
+                // later tool call error one by one.
+                let store = crate::control_remote::RemoteControlStore::connect(addr, key)?;
+                (Arc::new(store) as Arc<dyn ControlStore>, None)
+            }
+            None => {
+                let control = control_store_for_mcp(&default_db, store_uri, control_plane)?;
+                // Keys and the call audit follow the CONTROL plane, not the tree
+                // plane: a `--control-plane postgres://…` binds them to the shared
+                // `grovefs_control` schema (shape 6), exactly as a meta-server's
+                // `ctl_uri` precedence names the system of record. Without it they
+                // follow `--meta-store` as before.
+                let key_uri = control_plane.filter(|s| !s.trim().is_empty()).or(store_uri);
+                (control, ApiKeyStore::open_for(&default_db, key_uri).ok())
+            }
+        };
         let mut authed = None;
         if require_key {
             if let Some(s) = &keys {
@@ -3774,12 +3815,14 @@ pub fn serve(
     default_db: PathBuf,
     store_uri: Option<&str>,
     control_plane: Option<&str>,
+    control_server: Option<&str>,
+    control_key: Option<&str>,
     require_key: bool,
 ) -> std::io::Result<()> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     let mut session =
-        Session::new(default_db, store_uri, control_plane, require_key)
+        Session::new(default_db, store_uri, control_plane, control_server, control_key, require_key)
             .map_err(std::io::Error::other)?;
     if require_key {
         eprintln!(
@@ -3865,6 +3908,86 @@ mod tests {
         // unreachable by one stdio store.
         let e = control_store_for_mcp(&base, None, Some(pg)).err().unwrap();
         assert!(e.contains("shape 4"), "{e}");
+    }
+
+    /// A stand-in for `meta-server --control-listen`: one framed request per
+    /// exchange, answering the ops a governance session probes. It exists so the
+    /// `--control-server` routing (shape 4) can be tested with NO meta-server
+    /// running: the point is that the MCP store becomes a `RemoteControlStore`
+    /// whose calls leave this process, not that any particular verdict is right.
+    fn fake_control_server() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                let Ok(mut sock) = sock else { continue };
+                while let Ok((_op, body)) = crate::remote::proto::recv_request(&mut sock) {
+                    let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let r = match req["op"].as_str().unwrap_or("") {
+                        "info" => json!({"backend": "sqlite", "metadataBackend": "sqlite"}),
+                        "def.list" => json!([["lens_x", "base team\nonly /x\n"]]),
+                        "def.get" => json!("base team\nonly /x\n"),
+                        "physical.list" => json!(["team"]),
+                        _ => Value::Null,
+                    };
+                    let data = serde_json::to_vec(&json!({ "ok": true, "r": r })).unwrap();
+                    let mut w = sock.try_clone().unwrap();
+                    if crate::remote::proto::send_response(&mut w, 0, 0, &data).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        addr
+    }
+
+    /// Shape 4 over the wire: a `--control-server` session is backed by a
+    /// `RemoteControlStore`, so a governance tool call travels to the server (the
+    /// def it returns came from the fake, not from any local `--meta-dir`) while
+    /// the one op the control plane does not serve — opening a tree on the
+    /// operator machine (`list_view_tree`) — still refuses honestly by name.
+    #[test]
+    fn mcp_control_server_routes_governance_to_the_remote_plane() {
+        let addr = fake_control_server();
+        let home = db();
+        let mut sess =
+            Session::new(home, None, None, Some(&addr), Some("id:secret"), false).unwrap();
+        let r = sess
+            .handle(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                            "params":{"name":"list_views","arguments":{}}}))
+            .unwrap();
+        let text = r["result"]["content"][0]["text"].as_str().unwrap_or("").to_string();
+        assert!(
+            text.contains("lens_x") && text.contains("team"),
+            "the defs must come from the remote plane: {text}"
+        );
+        // The one tool a control plane cannot serve names the entrance that can.
+        let r = sess
+            .handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+                            "params":{"name":"list_view_tree","arguments":{"view":"team"}}}))
+            .unwrap();
+        let text = r["result"]["content"][0]["text"].as_str().unwrap_or("").to_string();
+        assert!(
+            r["result"]["isError"].as_bool() == Some(true) && text.contains("control-plane"),
+            "a remote store must refuse a local tree open, not fake it: {text}"
+        );
+    }
+
+    /// The two `--control-server` guards: a local `--require-api-key` gate makes
+    /// no sense without a local key store, and the admin key is mandatory. Both
+    /// are refused before any connection is made.
+    #[test]
+    fn mcp_control_server_guards_require_key_and_admin_credential() {
+        let addr = fake_control_server();
+        let home = db();
+        let e = Session::new(home.clone(), None, None, Some(&addr), Some("id:secret"), true)
+            .err()
+            .unwrap();
+        assert!(e.contains("Drop --require-api-key"), "{e}");
+        let e = Session::new(home, None, None, Some(&addr), None, false)
+            .err()
+            .unwrap();
+        assert!(e.contains("--api-key"), "{e}");
     }
 
     /// The treedb def plane: defs place by lineage off the def TEXT (there are
@@ -4715,7 +4838,7 @@ mod tests {
         let store = ApiKeyStore::open(&home).unwrap();
         let (_id, key) = store.create("agent-a").unwrap();
 
-        let mut sess = Session::new(home.clone(), None, None, true).unwrap();
+        let mut sess = Session::new(home.clone(), None, None, None, None, true).unwrap();
         // tools/list is gated: refused with a JSON-RPC error (not an in-result
         // isError) until a key authenticates.
         let refused = sess
@@ -4778,7 +4901,7 @@ mod tests {
         let store = ApiKeyStore::open(&home).unwrap();
         // require_key = false: the plain server behaves exactly as before (no
         // gate), while calls still land in the audit log for attribution.
-        let mut sess = Session::new(home.clone(), None, None, false).unwrap();
+        let mut sess = Session::new(home.clone(), None, None, None, None, false).unwrap();
         let r = sess
             .handle(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
             .unwrap();
@@ -4873,7 +4996,7 @@ mod tests {
         assert_eq!(bad["error"]["code"], -32002);
 
         // Under --require-api-key, resources/read is gated like the tools.
-        let mut sess = Session::new(home.clone(), None, None, true).unwrap();
+        let mut sess = Session::new(home.clone(), None, None, None, None, true).unwrap();
         let refused = sess
             .handle(&json!({"jsonrpc":"2.0","id":6,"method":"resources/read",
                             "params":{"uri":"grovefs://view/release/definition"}}))
@@ -4967,7 +5090,7 @@ mod tests {
     fn logging_setlevel_emits_notifications_above_threshold() {
         let home = db();
         seed_tree(&home, "team");
-        let mut sess = Session::new(home.clone(), None, None, false).unwrap();
+        let mut sess = Session::new(home.clone(), None, None, None, None, false).unwrap();
         // No threshold yet: a call queues nothing.
         sess.handle(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
                             "params":{"name":"list_views","arguments":{}}}));
