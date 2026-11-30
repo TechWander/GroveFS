@@ -134,7 +134,7 @@ PG 基础控制面的 6 张表是 `api_keys`、`mcp_calls`、`view_defs`、`web_
 
 #### treedb 治理边界与多实例放置
 
-- **离线 CLI 边界**：`view`、`mcp`、`refs`、`gc`（以及 `du`）带 `--meta-store treedb://…` 会被当场拒绝；治理必须走 `meta-server` 的远程控制面，支持远程治理的子命令使用 `--control-server`，而不是让 CLI 直接驱动引擎。
+- **离线 CLI 边界**：`view`、`refs`、`gc`（以及 `du`）带 `--meta-store treedb://…` 会被当场拒绝；治理必须走 `meta-server` 的远程控制面，支持远程治理的子命令使用 `--control-server`，而不是让 CLI 直接驱动引擎。例外：`--features treedb` 构建下 `grovefs mcp` 直接吃这串 URI——定义与密钥留本地控制目录、树面问引擎，与 meta-server 同语义（详见 `docs/mcp_treedb.md`）。
 - **新树放置**：逗号列表 `--meta-store treedb://a,b,...` 将新树放在“最闲的可写实例”。判据依次为可达且可写、树数最少、节点数最少、累计写 op 最少、serve set 顺序；名称哈希只在无法探测到可写引擎时兜底。
 - **已有树解析**：已存在的树不再重新计算放置，而是逐台查询引擎 `ListViews`，以引擎侧清单为准。
 - **证据边界**：treedb 单实例与多引擎放置有源码横幅和 ADR-0004 实测；多 meta-server × treedb 分片是 ADR-0004 与 ADR-0006 支持的组合，但本文不把它写成已有专项端到端实测。

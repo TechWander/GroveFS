@@ -3955,7 +3955,7 @@ $G refs --meta-dir /data/cluster --meta-store postgres://… rebuild
 | `du` | 可用 | 树问 meta-server、字节问 data-server：`du --view V --meta-server H:P --data-servers H:P`。离线形态这一档点名拒：`du --meta-store treedb://…`（env `GROVEFS_META_STORE` 指成 treedb 同理）回的是与 `view`/`refs`/`mcp` 同一形的 `error: grovefs du does not drive --meta-store treedb://…`，不会把 URI 丢进 PostgreSQL 打开器，所以这一档只用上面那条远程形态 | 同 SQLite（§8.4） |
 | `apikey` / 审计 / 网页账号 | 可用，且**留在服务端本地 SQLite** | 实测落点：`<meta-dir>/meta/_control/{api_keys,web_accounts}.db`（含 `-wal`/`-shm`）与 `store.key`；而 `meta/tbhome/lab/lab.layout` 在本地、同目录**没有** `.db`（树在引擎里） | PG 档才把整层控制面搬进 `grovefs_control`（§5.0） |
 | HA：`--role standby` / `--peer` / `--witness` | 启动即失败 | `--meta-store treedb://… cannot be combined with --role standby / --peer / --witness: GroveFS-native HA snapshot shipping is SQLite-only.` 后接的那句点名 treedb 自己的恢复方式 | 引擎 WAL/快照恢复，`meta-server` 单实例（§5.5） |
-| 离线命令直接吃 `--meta-store treedb://…` | 拒绝 | `grovefs view does not drive --meta-store treedb://…: only \`grovefs meta-server --meta-store treedb://host:port\` (an EXPERIMENTAL \`--features treedb\` build) serves that engine, so manage its views through it (\`--meta-server <host:port>\`)` | 走 `--control-server H:P --api-key <admin key>`（§3.5.2）；例外是 `grovefs import`，它自己实现了 treedb 臂 |
+| 离线命令直接吃 `--meta-store treedb://…` | 拒绝 | `grovefs view does not drive --meta-store treedb://…: only \`grovefs meta-server --meta-store treedb://host:port\` (an EXPERIMENTAL \`--features treedb\` build) serves that engine, so manage its views through it (\`--meta-server <host:port>\`)` | 走 `--control-server H:P --api-key <admin key>`（§3.5.2）；例外是 `grovefs import`，它自己实现了 treedb 臂；`grovefs mcp` 不在拒绝之列——`--features treedb` 构建直接吃这串 URI（`docs/mcp_treedb.md`） |
 
 ### 15.10 场景：已有目录零拷贝入库（三档通用）
 
@@ -4062,7 +4062,7 @@ GROVEFS_MCP_API_KEY='<id>:<secret>' $G mcp --meta-dir $D --require-api-key
 
 - 工具的写操作会改变**真实挂载点**看到的形状（派生视图/别名是服务端共享的），改前先用 `preview_rules` 预览、`validate_definition` 校验（见 `grovefs-mcp` skill）；
 - 每次准入都审计到具体 key：`$G apikey --meta-dir $D calls --limit 20`；
-- PG 后端下 MCP 只能看到本地 SQLite 视图（§15.9），别指望它管 PG 里的树。
+- PG 部署下给 `grovefs view`/`apikey`/`mcp` 接同一个 `--meta-store postgres://…`（或 env `GROVEFS_META_STORE`），定义、key 与审计都走共享的 `grovefs_control` 库，管理的正是服务端那批树；treedb 部署详见 `docs/mcp_treedb.md`。
 
 ### 15.15 场景：长命令瘦身（配置文件 + 环境变量）
 
@@ -4110,7 +4110,7 @@ $G meta-server --listen 0.0.0.0:50110
 
 ### 15.17 按后端完整路径（SQLite / PG / treedb 各自：部署→使用→运维→验收一整条照抄）
 
-上面按「要办的事」切场景；这一节换视角：**每种数据库一整条完整路径**，从头抄到尾，不必在 §15.2–§15.16 之间跳转。SQLite 与 PG 之间只有 **2 处落点不同**（原生 HA、就地 `gc --data-dir`），其余命令同名同参、只把 `--meta-dir` 换成 `--meta-store <URI>`；客户端挂载命令三档逐字相同。实验性的 treedb 档另有两处**形状**不同：落点是混合的（树在引擎里、控制面在服务端本地 SQLite），而且离线 `view`/`mcp`/`refs`/`gc` 带上 `treedb://` 会被当场拒——它的治理一律走服务端。逐命令对照见 §10.1，为什么选某档见 §4.1。拓扑沿用 §13：存储机 `192.168.1.10`、客户端 A/B、PG 主机 `192.168.1.20`、treedb 引擎主机 `192.168.1.30`，IP/路径/口令按实际替换。
+上面按「要办的事」切场景；这一节换视角：**每种数据库一整条完整路径**，从头抄到尾，不必在 §15.2–§15.16 之间跳转。SQLite 与 PG 之间只有 **2 处落点不同**（原生 HA、就地 `gc --data-dir`），其余命令同名同参、只把 `--meta-dir` 换成 `--meta-store <URI>`；客户端挂载命令三档逐字相同。实验性的 treedb 档另有两处**形状**不同：落点是混合的（树在引擎里、控制面在服务端本地 SQLite），而且离线 `view`/`refs`/`gc` 带上 `treedb://` 会被当场拒——它的治理一律走服务端（例外是 `--features treedb` 构建下的 `grovefs mcp`，它直接吃这串 URI，见 `docs/mcp_treedb.md`）。逐命令对照见 §10.1，为什么选某档见 §4.1。拓扑沿用 §13：存储机 `192.168.1.10`、客户端 A/B、PG 主机 `192.168.1.20`、treedb 引擎主机 `192.168.1.30`，IP/路径/口令按实际替换。
 
 #### 15.17.1 SQLite（默认档，不装任何数据库服务）
 
@@ -4179,7 +4179,7 @@ grovefs meta-server --meta-dir /data --meta-store treedb://192.168.1.30:50120 --
 grovefs apikey --meta-dir /data create --label ops --for admin --owner root   # 控制面就在本地，第一把 admin key 必须在持盘主机上铸
 ```
 
-**使用**（治理必须经服务端：离线命令带 `treedb://` 会被拒，出路就是 `--control-server` + 上面那把 key）：
+**使用**（治理默认经服务端：离线 `view`/`refs` 带 `treedb://` 会被拒，出路就是 `--control-server` + 上面那把 key；`--features treedb` 构建下的 `grovefs mcp` 直接吃 `treedb://`，见 `docs/mcp_treedb.md`）：
 
 ```bash
 grovefs view --control-server 192.168.1.10:50111 --api-key '<id>:<secret>' create --view share   # 树建在引擎里，本地不落 <view>.db
@@ -4199,7 +4199,7 @@ grovefs view --control-server 192.168.1.10:50111 --api-key '<id>:<secret>' list 
 
 **验收**：`view list` 列得出 share（这一档的「有哪些视图」由引擎回答）+ `findmnt` 显示挂载正常而客户端不知后端是引擎 + `graft`/`view export`/`view import`/`gc`/`refs rebuild` 五个动词逐条按原文拒绝并指名替代（§15.9）。
 
-**两坑**：① 离线命令驱动不了这一档——`view`/`mcp`/`refs` 带 `--meta-store treedb://…` 会当场拒并点名只有 `meta-server` 驱动引擎，`gc` 没有 `--meta-store` 这个 flag（它的后端来自 `GROVEFS_META_STORE`），指成 treedb 拿到同一句点名拒绝；② **引擎 PITR 不回滚本地控制面**——回到某个 seq 之后，水位之后建的视图随引擎消失，但水位之前铸造的 key、之前建的定义还在本地库里，**两半要按同一个时间点一起退**（§12.3）。
+**两坑**：① 离线命令驱动不了这一档——`view`/`refs` 带 `--meta-store treedb://…` 会当场拒并点名只有 `meta-server` 驱动引擎（例外：`grovefs mcp` 在 `--features treedb` 构建下直接吃这串 URI，见 `docs/mcp_treedb.md`），`gc` 没有 `--meta-store` 这个 flag（它的后端来自 `GROVEFS_META_STORE`），指成 treedb 拿到同一句点名拒绝；② **引擎 PITR 不回滚本地控制面**——回到某个 seq 之后，水位之后建的视图随引擎消失，但水位之前铸造的 key、之前建的定义还在本地库里，**两半要按同一个时间点一起退**（§12.3）。
 
 ---
 
