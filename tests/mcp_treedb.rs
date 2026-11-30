@@ -23,9 +23,11 @@
 
 #![cfg(feature = "treedb")]
 
-use grovefs::mcp::{control_store_for, list_views, view_tree, TreeTarget};
+use grovefs::mcp::{control_store_for, control_store_for_mcp, list_views, view_tree, TreeTarget};
 use grovefs::meta::ROOT_INO;
+use std::net::TcpStream;
 use std::path::PathBuf;
+use std::time::Duration;
 
 const DEFAULT_URI: &str = "treedb://127.0.0.1:7777,127.0.0.1:7778";
 
@@ -80,6 +82,59 @@ fn store_routes_treedb_backend_split() {
     // `tree_home_rel` has no base-relative answer for an engine tree.
     assert_eq!(store.tree_home_rel("anything"), "");
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Deployment shape 6 wiring: a `treedb://` store plus a `--control-plane
+/// postgres://…` folds into ONE store whose DEF plane is PostgreSQL (so
+/// `backend()` == "postgres", matching a meta-server running the same split)
+/// while the TREE plane stays the engine (`tree_backend()` == "treedb"). Only
+/// construction and the def plane are exercised — neither contacts the engine —
+/// so this self-skips when no PostgreSQL answers (the `tests/pg_*.rs` probe).
+#[test]
+fn shape6_folds_pg_defplane_over_treedb_trees() {
+    let Some(pg) = test_pg_uri() else {
+        eprintln!("SKIP mcp_treedb/shape6: no PostgreSQL reachable");
+        return;
+    };
+    let base = temp_base();
+    let engine = "treedb://127.0.0.1:7777"; // never reached by construction/defs
+    let store = control_store_for_mcp(&base, Some(engine), Some(&pg))
+        .expect("a treedb store with a PG control plane must fold to the shape-6 store");
+    assert_eq!(
+        store.backend(),
+        "postgres",
+        "the def plane follows the shared control plane"
+    );
+    assert_eq!(store.tree_backend(), "treedb", "the tree plane stays the engine");
+    let d = store.describe();
+    assert!(d.contains("PostgreSQL control plane"), "{d}");
+    assert!(d.contains("treedb engine"), "{d}");
+    // The def plane is genuinely PG: a definition round-trips through the shared
+    // schema without ever opening an engine tree.
+    store.put_def("shape6_probe", "base anything\nonly /x\n").unwrap();
+    assert_eq!(
+        store.get_def_raw("shape6_probe").unwrap().as_deref(),
+        Some("base anything\nonly /x\n")
+    );
+    assert!(store.remove_def("shape6_probe").unwrap());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A PostgreSQL this machine can reach, or `None` (→ self-skip), matching the
+/// probe convention of the `tests/pg_*.rs` suites.
+fn test_pg_uri() -> Option<String> {
+    if let Ok(u) = std::env::var("GROVEFS_PG_TEST_URI") {
+        if !u.trim().is_empty() {
+            return Some(u);
+        }
+    }
+    for port in [5432u16, 5433] {
+        let addr = format!("127.0.0.1:{port}").parse().ok()?;
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok() {
+            return Some(format!("postgres://grove:grovepw@127.0.0.1:{port}/grovefs"));
+        }
+    }
+    None
 }
 
 /// The real tool paths against a live engine, self-skipping without one.

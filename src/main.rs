@@ -1100,6 +1100,17 @@ USAGE EXAMPLES
         /// per-call `db_path` override: one URI, one system of record.
         #[arg(long = "meta-store", value_name = "URI")]
         store: Option<String>,
+        /// Control-plane backend for a treedb `--meta-store` (deployment shape 6):
+        /// a `postgres://…` URI binds definitions, keys and the call audit to the
+        /// shared `grovefs_control` schema while the view TREES stay in the engine
+        /// — the same split a `meta-server --meta-store treedb://… --control-plane
+        /// postgres://…` runs. Only valid alongside a `treedb://` `--meta-store`: a
+        /// PostgreSQL `--meta-store` already carries its own control plane, and a
+        /// shared control plane over local SQLite trees is a meta-server ring shape
+        /// that one stdio process cannot reach (govern those through a governance
+        /// command's `--control-server`).
+        #[arg(long = "control-plane", value_name = "URI")]
+        control_plane: Option<String>,
     },
     /// Manage the MCP server's API keys and read its call-audit log.
     ///
@@ -5908,6 +5919,7 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
             db_path,
             require_api_key,
             store,
+            control_plane,
         } => {
             // The agent entrance onto the same governance API: an MCP client
             // spawns this over stdio; EOF on stdin shuts it down. Control
@@ -5930,6 +5942,7 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
             grovefs::mcp::serve(
                 db_path.unwrap_or_else(|| base.clone()),
                 store.as_deref(),
+                control_plane.as_deref(),
                 require_api_key,
             )?;
         }

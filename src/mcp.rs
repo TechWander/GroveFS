@@ -985,10 +985,13 @@ impl ControlStore for PgControlStore {
 pub struct TreedbControlStore {
     /// The local control-plane root (definitions + `_control/` keys & audit).
     base: PathBuf,
-    /// The def plane: the same file store a treedb `meta-server` runs, with the
-    /// engine-trees flag set so fresh def slots place by lineage off the def
-    /// TEXT (there are no local db files to key the family walk on).
-    defs: FileControlStore,
+    /// The def plane. For a plain treedb run this is the same engine-aware file
+    /// store a `meta-server` uses (defs place by lineage off the def TEXT, since
+    /// there are no local db files to key the family walk on); when `--control-plane
+    /// postgres://…` points the control plane at a shared schema (deployment shape
+    /// 6) it becomes a [`PgControlStore`] instead — only THIS field changes, the
+    /// tree plane below always talks to the engine.
+    defs: Arc<dyn ControlStore>,
     /// Every routed engine address (a comma-list `--meta-store` spreads new
     /// trees across them by load; existing ones resolve per engine listing).
     addrs: Vec<String>,
@@ -1000,7 +1003,26 @@ impl TreedbControlStore {
         let addrs = crate::treedb_store::parse_addrs(uri)?;
         Ok(Self {
             base: base.to_path_buf(),
-            defs: FileControlStore::new(base).with_engine_trees(),
+            defs: Arc::new(FileControlStore::new(base).with_engine_trees()),
+            addrs,
+        })
+    }
+
+    /// Deployment shape 6: the same engine tree plane, but definitions, keys and
+    /// the call audit live in the SHARED PostgreSQL control plane named by
+    /// `control_plane` (`--control-plane postgres://…`), exactly as a
+    /// `meta-server --meta-store treedb://… --control-plane postgres://…` splits
+    /// them. The def plane swaps to a [`PgControlStore`]; every tree question
+    /// still resolves against the engine at `uri`.
+    pub fn new_with_control_plane(
+        base: &Path,
+        uri: &str,
+        control_plane: &str,
+    ) -> Result<Self, String> {
+        let addrs = crate::treedb_store::parse_addrs(uri)?;
+        Ok(Self {
+            base: base.to_path_buf(),
+            defs: Arc::new(PgControlStore::new(control_plane)?),
             addrs,
         })
     }
@@ -1009,18 +1031,28 @@ impl TreedbControlStore {
 #[cfg(feature = "treedb")]
 impl ControlStore for TreedbControlStore {
     fn backend(&self) -> &'static str {
-        // The CONTROL plane is the local SQLite, exactly as a treedb
-        // `meta-server` reports it (`rt.control.backend()` == "sqlite"); it is
-        // the TREES that live in the engine, and `tree_backend` below says so.
-        "sqlite"
+        // The CONTROL plane follows the def store: the local SQLite for a plain
+        // treedb run (a `meta-server` reports `rt.control.backend()` == "sqlite"),
+        // or "postgres" when `--control-plane` binds defs/keys to the shared
+        // schema (shape 6). It is the TREES that always live in the engine, and
+        // `tree_backend` below says so.
+        self.defs.backend()
     }
 
     fn describe(&self) -> String {
-        format!(
-            "{} (local files: definitions & keys; view trees in the treedb engine @ {})",
-            self.base.display(),
-            self.addrs.join(", ")
-        )
+        if self.defs.backend() == "postgres" {
+            format!(
+                "{} (definitions & keys in the shared PostgreSQL control plane; view trees in the treedb engine @ {})",
+                self.base.display(),
+                self.addrs.join(", ")
+            )
+        } else {
+            format!(
+                "{} (local files: definitions & keys; view trees in the treedb engine @ {})",
+                self.base.display(),
+                self.addrs.join(", ")
+            )
+        }
     }
 
     fn tree_backend(&self) -> &'static str {
@@ -1061,7 +1093,7 @@ impl ControlStore for TreedbControlStore {
         // reading another store), matching the PG store's contract.
         Arc::new(Self {
             base: self.base.clone(),
-            defs: FileControlStore::new(&self.base).with_engine_trees(),
+            defs: self.defs.clone(),
             addrs: self.addrs.clone(),
         })
     }
@@ -1216,6 +1248,66 @@ pub fn control_store_for(
         )),
         _ => Ok(Arc::new(FileControlStore::new(base))),
     }
+}
+
+/// The control store for the `grovefs mcp` entrance. Identical to
+/// [`control_store_for`] until a `--control-plane` is given: the one backend
+/// split a single governance store can fold is deployment shape 6 — a
+/// `treedb://` `--meta-store` plus a `--control-plane postgres://…`, which puts
+/// definitions, keys and the call audit in the shared `grovefs_control` schema
+/// while the view TREES stay in the engine (`TreedbControlStore`'s def plane
+/// swapped from local files to a `PgControlStore`). Every other `--control-plane`
+/// combination is refused by name:
+/// - with a `postgres://` `--meta-store`: redundant (that store's first instance
+///   already IS the control plane, and a second would split `grovefs_control`);
+/// - with local SQLite trees (shape 4): a meta-server RING concern — the trees
+///   live on each node's own disk and one stdio process cannot reach them, so
+///   governance belongs to a governance command's `--control-server`.
+///
+/// With no `--control-plane` this is exactly [`control_store_for`], so the local,
+/// PG and single-treedb shapes route unchanged.
+pub fn control_store_for_mcp(
+    base: &Path,
+    store_uri: Option<&str>,
+    control_plane: Option<&str>,
+) -> Result<Arc<dyn ControlStore>, String> {
+    let cp = match control_plane.map(str::trim).filter(|s| !s.is_empty()) {
+        None => return control_store_for(base, store_uri),
+        Some(cp) => cp,
+    };
+    if !crate::pg_store::is_pg_store(cp) {
+        return Err(format!(
+            "`--control-plane {cp}` must be a PostgreSQL URI (`postgres://…`): a treedb run's \
+             control plane is either its local SQLite (drop the flag) or a shared PG schema."
+        ));
+    }
+    if let Some(u) = store_uri {
+        // A PG --meta-store already binds its own first instance as the control
+        // plane; naming a second would split grovefs_control across databases.
+        if crate::pg_store::is_pg_store(u) {
+            return Err(
+                "--control-plane is not needed with a --meta-store postgres://…: the control plane \
+                 is already that store's first instance, and a second would split grovefs_control \
+                 across two databases. Drop --control-plane."
+                    .to_string(),
+            );
+        }
+        #[cfg(feature = "treedb")]
+        if crate::treedb_store::is_treedb_store(u) {
+            return TreedbControlStore::new_with_control_plane(base, u, cp)
+                .map(|s| Arc::new(s) as Arc<dyn ControlStore>);
+        }
+    }
+    // A PostgreSQL control plane over local SQLite trees is deployment shape 4,
+    // which only a meta-server ring serves (routing across nodes); refuse rather
+    // than silently govern definitions while seeing just this one node's trees.
+    Err(
+        "a --control-plane over local SQLite view trees (deployment shape 4) is a meta-server ring \
+         shape: the trees live on each node's own disk and a single `grovefs mcp` process cannot \
+         reach them. Govern the ring through a governance command's --control-server, or bind \
+         --meta-store postgres://… if the trees live in PostgreSQL (shape 5)."
+            .to_string(),
+    )
 }
 
 /// The local file control plane for `base` — exactly what
@@ -3495,10 +3587,16 @@ impl Session {
     pub fn new(
         default_db: PathBuf,
         store_uri: Option<&str>,
+        control_plane: Option<&str>,
         require_key: bool,
     ) -> Result<Self, String> {
-        let control = control_store_for(&default_db, store_uri)?;
-        let keys = ApiKeyStore::open_for(&default_db, store_uri).ok();
+        let control = control_store_for_mcp(&default_db, store_uri, control_plane)?;
+        // Keys and the call audit follow the CONTROL plane, not the tree plane: a
+        // `--control-plane postgres://…` binds them to the shared `grovefs_control`
+        // schema (shape 6), exactly as a meta-server's `ctl_uri` precedence names
+        // the system of record. Without it they follow `--meta-store` as before.
+        let key_uri = control_plane.filter(|s| !s.trim().is_empty()).or(store_uri);
+        let keys = ApiKeyStore::open_for(&default_db, key_uri).ok();
         let mut authed = None;
         if require_key {
             if let Some(s) = &keys {
@@ -3675,12 +3773,14 @@ impl Session {
 pub fn serve(
     default_db: PathBuf,
     store_uri: Option<&str>,
+    control_plane: Option<&str>,
     require_key: bool,
 ) -> std::io::Result<()> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     let mut session =
-        Session::new(default_db, store_uri, require_key).map_err(std::io::Error::other)?;
+        Session::new(default_db, store_uri, control_plane, require_key)
+            .map_err(std::io::Error::other)?;
     if require_key {
         eprintln!(
             "[grovefs mcp] api-key auth REQUIRED (state-touching methods — tools/list, tools/call, resources/*, completion/complete — gated until a key in `initialize` authenticates; mint one with `grovefs apikey create`)"
@@ -3739,6 +3839,32 @@ mod tests {
 
     fn fstore(p: &Path) -> Arc<dyn ControlStore> {
         Arc::new(FileControlStore::new(p))
+    }
+
+    /// `grovefs mcp`'s control-plane router. Without `--control-plane` it is
+    /// exactly `control_store_for`; with one, only the treedb+PG fold (shape 6)
+    /// is valid and every other combination is refused by name. These branches
+    /// are pure routing decisions and need no backend running.
+    #[test]
+    fn control_store_for_mcp_control_plane_routing() {
+        let base = db();
+        // An unreachable PG endpoint: the router only inspects the URI grammar
+        // here, never opens the pool, so a closed port is fine.
+        let pg = "postgres://grove:grovepw@127.0.0.1:59999/grovefs";
+        // No control plane → the local / `--meta-store` store, unchanged.
+        assert!(control_store_for_mcp(&base, None, None).is_ok());
+        // A non-PostgreSQL control plane is refused — there is no other shared
+        // control schema to fold a treedb run onto.
+        let e = control_store_for_mcp(&base, None, Some("mysql://h/db")).err().unwrap();
+        assert!(e.contains("must be a PostgreSQL"), "{e}");
+        // A PG `--meta-store` already carries its own control plane; naming a
+        // second would split grovefs_control across two databases.
+        let e = control_store_for_mcp(&base, Some(pg), Some(pg)).err().unwrap();
+        assert!(e.contains("already that store's first instance"), "{e}");
+        // A shared control plane over local SQLite trees is the ring shape (4),
+        // unreachable by one stdio store.
+        let e = control_store_for_mcp(&base, None, Some(pg)).err().unwrap();
+        assert!(e.contains("shape 4"), "{e}");
     }
 
     /// The treedb def plane: defs place by lineage off the def TEXT (there are
@@ -4589,7 +4715,7 @@ mod tests {
         let store = ApiKeyStore::open(&home).unwrap();
         let (_id, key) = store.create("agent-a").unwrap();
 
-        let mut sess = Session::new(home.clone(), None, true).unwrap();
+        let mut sess = Session::new(home.clone(), None, None, true).unwrap();
         // tools/list is gated: refused with a JSON-RPC error (not an in-result
         // isError) until a key authenticates.
         let refused = sess
@@ -4652,7 +4778,7 @@ mod tests {
         let store = ApiKeyStore::open(&home).unwrap();
         // require_key = false: the plain server behaves exactly as before (no
         // gate), while calls still land in the audit log for attribution.
-        let mut sess = Session::new(home.clone(), None, false).unwrap();
+        let mut sess = Session::new(home.clone(), None, None, false).unwrap();
         let r = sess
             .handle(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
             .unwrap();
@@ -4747,7 +4873,7 @@ mod tests {
         assert_eq!(bad["error"]["code"], -32002);
 
         // Under --require-api-key, resources/read is gated like the tools.
-        let mut sess = Session::new(home.clone(), None, true).unwrap();
+        let mut sess = Session::new(home.clone(), None, None, true).unwrap();
         let refused = sess
             .handle(&json!({"jsonrpc":"2.0","id":6,"method":"resources/read",
                             "params":{"uri":"grovefs://view/release/definition"}}))
@@ -4841,7 +4967,7 @@ mod tests {
     fn logging_setlevel_emits_notifications_above_threshold() {
         let home = db();
         seed_tree(&home, "team");
-        let mut sess = Session::new(home.clone(), None, false).unwrap();
+        let mut sess = Session::new(home.clone(), None, None, false).unwrap();
         // No threshold yet: a call queues nothing.
         sess.handle(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
                             "params":{"name":"list_views","arguments":{}}}));
