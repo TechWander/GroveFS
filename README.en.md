@@ -7,12 +7,13 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/language-Rust-orange.svg)](https://www.rust-lang.org/)
 [![Cargo version](https://img.shields.io/badge/cargo--version-0.1.0-blue.svg)](Cargo.toml)
+[![CI](https://github.com/TechWander/GroveFS/actions/workflows/ci.yml/badge.svg)](https://github.com/TechWander/GroveFS/actions/workflows/ci.yml)
 [![GitHub release](https://img.shields.io/github/v/release/TechWander/GroveFS)](https://github.com/TechWander/GroveFS/releases)
 [![GitHub downloads](https://img.shields.io/github/downloads/TechWander/GroveFS/total.svg)](https://github.com/TechWander/GroveFS/releases)
 [![GitHub stars](https://img.shields.io/github/stars/TechWander/GroveFS?style=social)](https://github.com/TechWander/GroveFS/stargazers)
 [![Gitee stars](https://img.shields.io/gitee/stars/techwanderer/grovefs?style=social)](https://gitee.com/techwanderer/grovefs/stargazers)
 
-[中文](README.md) · [User Guide](USAGE.en.md) · [Deployment Guide](docs/deploy.html) · [Releases](https://github.com/TechWander/GroveFS/releases)
+[中文](README.md) · [User Guide](USAGE.en.md) · [Deployment Guide](docs/deploy.html) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Releases](https://github.com/TechWander/GroveFS/releases)
 
 > **A genuinely isolated filesystem for AI agents and multi-tenant applications, mounted like a local directory.**
 
@@ -128,10 +129,10 @@ This is an unauthenticated loopback demo. Before exposing the services, enable a
 | Remote governance | Use `meta-server --control-listen` and an admin key to operate a remote deployment without database credentials. |
 | Multiple backends | SQLite needs no external database, PostgreSQL uses one schema per view, and treedb is an experimental standalone engine backend. |
 | High availability | SQLite supports primary/standby, sync or async replication, and witness arbitration; PostgreSQL HA is delegated to PostgreSQL itself. |
-| Sharding and scale | Multiple meta-servers shard views through a placement table, multiple data-servers can stripe bytes, and PG pools support warm floors, burst growth, and idle reaping. |
-| Data tooling | Zero-copy import, offline GC, reference-ledger rebuild, directory pagination, and READDIRPLUS. |
-| Consistency and locks | Cross-client invalidation, `flock`/`fcntl` advisory locks, and an optional strict no-cache mode. |
-| CLI | `manager`, `meta-server`, `data-server`, `mount`, `umount`, `view`, `apikey`, `web`, `mcp`, `import`, `gc`, and more. |
+| Sharding and scale | Multiple meta-servers shard views through a placement table; multiple data-servers stripe bytes in 16 MiB chunks by default, with `mount --stripe-bytes` for new objects; PG pools support warm floors, burst growth, and idle reaping. |
+| Data tooling | Zero-copy import, `du` capacity reports, offline GC, `refs rebuild`, `view stats`, `view export`/`import`, directory pagination, and READDIRPLUS. |
+| Consistency and locks | Cross-client invalidation and `flock`/`fcntl` advisory locks by default; use `mount --no-cache` for zero TTL and page-cache bypass. |
+| CLI | `manager`, `meta-server`, `data-server`, `mount`, `umount`, `view`, `apikey`, `web`, `mcp`, `import`, `gc`, `du`, `refs`, and more. |
 | MCP | Expose 10 view-governance tools over stdio; the control plane only, with no filesystem mount. |
 
 ## Deployment guide
@@ -141,6 +142,17 @@ All three deployment tiers share the same client protocol and mount command. The
 ### Single-machine development
 
 The quick start above is the shortest path: four processes on one host, loopback addresses, and embedded SQLite with no external database. See the [User Guide](USAGE.en.md) or [docs/deploy.html#s11](docs/deploy.html#s11) for the full walkthrough.
+
+### Docker image
+
+The repository includes a [Dockerfile](Dockerfile) that builds an image with the servers and CLI:
+
+```bash
+docker build -t grovefs:local .
+docker run grovefs:local --help
+```
+
+The image runs as a non-root user by default. FUSE inside a container still requires `/dev/fuse` from the host and the relevant device permissions; for production, use one of the deployment topologies below.
 
 ### Distributed SQLite
 
@@ -211,6 +223,8 @@ flock -x /mnt/team/workspace.lock -c 'echo locked'
 
 GroveFS does not ship a `gfs` file-command wrapper. Once mounted, use the standard `ls`, `cat`, `mv`, `flock`, and other system tools directly.
 
+Default cross-client invalidation makes creates, deletes, renames, and appends visible to other mounts without waiting for a TTL. Add `--no-cache` when you need zero TTL and page-cache bypass.
+
 ### Mint, rotate, and revoke API keys
 
 ```bash
@@ -242,6 +256,34 @@ grovefs web --control-server 127.0.0.1:50054 \
 
 The default bind is loopback-only. For remote access, use an SSH tunnel or a TLS-enabled reverse proxy; do not expose the plaintext HTTP console directly to the internet.
 
+### Remote operations and observability
+
+These commands bypass FUSE and inspect topology, capacity, orphaned objects, and view state directly. `ADMIN_KEY` is an admin-scope `<id>:<secret>` pair; `gc` only scans by default and does not delete objects.
+
+```bash
+# Show registered nodes and roster status
+grovefs manager status --server 10.0.0.5:50055 \
+  --join-key-file /srv/mgr/manager/join.key
+
+# Measure the view tree and bytes; striped stores need every data-server
+grovefs du --meta-server 10.0.0.5:50110 --view team \
+  --data-servers 10.0.0.5:50100
+
+# Scan orphaned objects through the control plane and print JSON
+grovefs gc --control-server 10.0.0.5:50111 \
+  --api-key "$ADMIN_KEY" --data-servers 10.0.0.5:50100 \
+  --older-than 1h --json
+
+# Rebuild the reference ledger and inspect session/resident state
+grovefs refs --control-server 10.0.0.5:50111 \
+  --api-key "$ADMIN_KEY" rebuild
+grovefs view --control-server 10.0.0.5:50111 --api-key "$ADMIN_KEY" \
+  stats --view team --json
+
+# Export metadata offline; migrate the actual bytes separately
+grovefs view --meta-dir /data/cluster export --view team --out team.jsonl
+```
+
 ## Architecture at a glance
 
 ```text
@@ -269,19 +311,21 @@ The default bind is loopback-only. For remote access, use an SSH tunnel or a TLS
 
 ## Current development focus
 
-The current source version is **Cargo 0.1.0**. The master branch focuses on manager-based mount bootstrap, the five-page web console, remote governance, multi-meta-server sharding, elastic PostgreSQL pools, and the experimental treedb backend. Use [Releases](https://github.com/TechWander/GroveFS/releases) for release history; this README does not duplicate the full changelog.
+The current source version is **Cargo 0.1.0**. The master branch focuses on manager-based mount bootstrap, the five-page web console, remote governance, multi-meta-server sharding, elastic PostgreSQL pools, and the experimental treedb backend. Use [Releases](https://github.com/TechWander/GroveFS/releases) and [CHANGELOG.md](CHANGELOG.md) for release history; this README does not duplicate the full changelog.
 
 ## Community and contributing
 
 - **Report issues**: [GitHub Issues](https://github.com/TechWander/GroveFS/issues) · [Gitee Issues](https://gitee.com/techwanderer/grovefs/issues)
 - **File a useful report**: include your OS, GroveFS version, full command, minimal reproduction steps, and relevant logs; redact secrets and user data first.
-- **Develop and test**: read the [extension-development section of the User Guide](USAGE.en.md#16-internal-mechanism-overview-and-extension-development-for-readers-who-change-the-code), then run `cargo fmt`, `cargo clippy`, `cargo test`, and the documentation checks.
-- **Code of conduct**: be respectful, specific, and reproducible; do not post keys, tokens, or user data in public security reports.
+- **Develop and test**: read [CONTRIBUTING.md](CONTRIBUTING.md) and the [extension-development section of the User Guide](USAGE.en.md#16-internal-mechanism-overview-and-extension-development-for-readers-who-change-the-code), then run the build, tests, and documentation checks.
+- **Code of conduct**: be respectful, specific, and reproducible; report security issues privately according to [SECURITY.md](SECURITY.md), without public keys, tokens, or user data.
 
 GroveFS is licensed under the [Apache License 2.0](LICENSE).
 
 ## Star History
 
 [![Star History Chart](https://api.star-history.com/svg?repos=TechWander/GroveFS&type=Date)](https://star-history.com/#TechWander/GroveFS&Date)
+
+Star History uses a public SVG API and needs no extra configuration. If it is rate-limited, generate a static SVG with the star-history CLI instead.
 
 **If GroveFS helps you, a Star is the best way to show support.**

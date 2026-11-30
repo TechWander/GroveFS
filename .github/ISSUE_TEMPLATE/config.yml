@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/TechWander/GroveFS/security/advisories/new
+    about: Report security vulnerabilities privately through GitHub Security Advisories.
+  - name: Documentation
+    url: https://github.com/TechWander/GroveFS/blob/master/USAGE.en.md
+    about: Read the user guide before opening an issue.

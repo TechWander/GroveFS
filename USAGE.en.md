@@ -1855,7 +1855,7 @@ The JSON carries, for every **declared** address, `registered` / `seen_secs_ago`
 
 **Failure boundary**: kill the manager and existing mounts keep reading and writing (the data plane never goes through it); what is affected is NEW mounts, which fail closed. Declarations live in `<state-dir>/manager/deployments.json`, and `serve` stats its mtime before every request and re-reads only on change — which is why `define` can be a standalone short command (no daemon-side credential, no restart) and why a restarted manager needs no re-define. **Topology cost**: one more listening port reachable from every node AND every client (a separate port from the meta/data planes, so a cross-machine deployment opens it explicitly), carrying roughly one request/response per node per ~30s plus one per mount; **latency cost** = one extra TCP round-trip per mount plus one local HMAC-SHA256 verify; **IO-path delta = 0**.
 
-The honest strength ceiling (an HMAC is symmetric, so a client that can verify can also sign), what the Data-Access Capability already disarms, and every rejected alternative and residual risk: [`docs/adr/0001-manager.md`](adr/0001-manager.md). End-to-end assertions: `.build-bin/test_manager.sh` (§0–§10).
+The honest strength ceiling (an HMAC is symmetric, so a client that can verify can also sign), what the Data-Access Capability already disarms, and every rejected alternative and residual risk: [`docs/adr/0001-manager.md`](docs/adr/0001-manager.md). End-to-end assertions: `.build-bin/test_manager.sh` (§0–§10).
 
 ---
 

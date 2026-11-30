@@ -1,0 +1,11 @@
+.git
+.github
+target
+data
+tmp
+.build-bin
+.bneck
+paper
+docs
+console
+*.md

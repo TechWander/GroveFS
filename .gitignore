@@ -3,6 +3,9 @@
 # 论文源(paper/) 等；本地文件保留，仅从索引移除。
 /.*/
 !/.gitignore
+# GitHub Actions, issue templates, and community files are public repository content.
+!/.github/
+!/.github/**
 /paper/
 
 # Rust build artifacts

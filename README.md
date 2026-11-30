@@ -7,12 +7,13 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/language-Rust-orange.svg)](https://www.rust-lang.org/)
 [![Cargo version](https://img.shields.io/badge/cargo--version-0.1.0-blue.svg)](Cargo.toml)
+[![CI](https://github.com/TechWander/GroveFS/actions/workflows/ci.yml/badge.svg)](https://github.com/TechWander/GroveFS/actions/workflows/ci.yml)
 [![GitHub release](https://img.shields.io/github/v/release/TechWander/GroveFS)](https://github.com/TechWander/GroveFS/releases)
 [![GitHub downloads](https://img.shields.io/github/downloads/TechWander/GroveFS/total.svg)](https://github.com/TechWander/GroveFS/releases)
 [![GitHub stars](https://img.shields.io/github/stars/TechWander/GroveFS?style=social)](https://github.com/TechWander/GroveFS/stargazers)
 [![Gitee stars](https://img.shields.io/gitee/stars/techwanderer/grovefs?style=social)](https://gitee.com/techwanderer/grovefs/stargazers)
 
-[English](README.en.md) · [使用手册](USAGE.md) · [部署指南](docs/deploy.html) · [Releases](https://github.com/TechWander/GroveFS/releases)
+[English](README.en.md) · [使用手册](USAGE.md) · [部署指南](docs/deploy.html) · [更新记录](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md) · [Releases](https://github.com/TechWander/GroveFS/releases)
 
 > **给 AI Agent 和多租户应用一棵真正隔离、可以像本地目录一样使用的文件系统。**
 
@@ -128,10 +129,10 @@ hello from GroveFS
 | 远程治理 | `meta-server --control-listen` 让运维人员用 admin key 管理远端部署，而不必接触数据库密码。 |
 | 多后端 | SQLite 零外部依赖；PostgreSQL 使用 schema-per-view；treedb 为实验性独立引擎后端。 |
 | 高可用 | SQLite 支持 primary/standby、同步或异步复制以及 witness 仲裁；PG 高可用交给 PostgreSQL 自身。 |
-| 分片与扩展 | 多 meta-server 通过放置表分片；多 data-server 可条带存储；PG 连接池支持预热、突发扩容和空闲回收。 |
-| 数据工具 | 支持零拷贝 import、离线 GC、引用账本重建、目录分页和 READDIRPLUS。 |
-| 一致性与锁 | 跨客户端失效推送、`flock`/`fcntl` advisory lock、可选严格无缓存模式。 |
-| CLI | `manager`、`meta-server`、`data-server`、`mount`、`umount`、`view`、`apikey`、`web`、`mcp`、`import`、`gc` 等。 |
+| 分片与扩展 | 多 meta-server 通过放置表分片；多 data-server 默认按 16 MiB 条带存储，可用 `mount --stripe-bytes` 调整新对象；PG 连接池支持预热、突发扩容和空闲回收。 |
+| 数据工具 | 支持零拷贝 import、`du` 容量统计、离线 GC、`refs rebuild`、`view stats`、`view export`/`import`、目录分页和 READDIRPLUS。 |
+| 一致性与锁 | 默认跨客户端失效推送、`flock`/`fcntl` advisory lock；需要零 TTL 和绕过页缓存时使用 `mount --no-cache`。 |
+| CLI | `manager`、`meta-server`、`data-server`、`mount`、`umount`、`view`、`apikey`、`web`、`mcp`、`import`、`gc`、`du`、`refs` 等。 |
 | MCP | 通过 stdio 暴露 10 个视图治理工具，只操作控制面，不挂载文件系统。 |
 
 ## 部署指南
@@ -141,6 +142,17 @@ hello from GroveFS
 ### 单机开发
 
 最快路径就是上面的快速上手：四个进程同机、回环地址、内嵌 SQLite，无需外部数据库。完整步骤见 [USAGE.md](USAGE.md) 或 [docs/deploy.html#s11](docs/deploy.html#s11)。
+
+### Docker 镜像
+
+仓库提供 [Dockerfile](Dockerfile)，可构建包含服务端与 CLI 的镜像：
+
+```bash
+docker build -t grovefs:local .
+docker run grovefs:local --help
+```
+
+镜像默认以非 root 用户运行。容器内 FUSE 挂载仍需宿主机提供 `/dev/fuse` 并授予相应设备权限；生产部署建议按下面的三档拓扑运行服务。
 
 ### SQLite 分布式
 
@@ -211,6 +223,8 @@ flock -x /mnt/team/workspace.lock -c 'echo locked'
 
 GroveFS 没有名为 `gfs` 的文件命令封装；挂载后直接使用系统自带的 `ls`、`cat`、`mv`、`flock` 等工具。
 
+默认的跨客户端失效推送会让另一挂载中的新建、删除、重命名和追加及时可见；需要零 TTL、绕过页缓存的严格模式时，在挂载命令中加入 `--no-cache`。
+
 ### 铸造、轮换和撤销 API key
 
 ```bash
@@ -242,6 +256,34 @@ grovefs web --control-server 127.0.0.1:50054 \
 
 默认只监听回环地址。需要远程访问时，请使用 SSH 隧道或带 TLS 的反向代理；不要把明文 HTTP 管理台直接暴露到公网。
 
+### 远程运维与可观测性
+
+以下命令不经过 FUSE，可直接核对拓扑、容量、孤儿对象和视图状态。`ADMIN_KEY` 是具备 `admin` scope 的 `<id>:<secret>`；`gc` 默认只扫描，不删除对象。
+
+```bash
+# 查看已注册节点与 roster 状态
+grovefs manager status --server 10.0.0.5:50055 \
+  --join-key-file /srv/mgr/manager/join.key
+
+# 直接统计视图树与字节；条带存储需列出全部 data-server
+grovefs du --meta-server 10.0.0.5:50110 --view team \
+  --data-servers 10.0.0.5:50100
+
+# 通过控制面扫描孤儿对象，并以 JSON 输出
+grovefs gc --control-server 10.0.0.5:50111 \
+  --api-key "$ADMIN_KEY" --data-servers 10.0.0.5:50100 \
+  --older-than 1h --json
+
+# 重建引用账本，查看会话与驻留状态
+grovefs refs --control-server 10.0.0.5:50111 \
+  --api-key "$ADMIN_KEY" rebuild
+grovefs view --control-server 10.0.0.5:50111 --api-key "$ADMIN_KEY" \
+  stats --view team --json
+
+# 离线导出元数据树；真实字节需单独迁移
+grovefs view --meta-dir /data/cluster export --view team --out team.jsonl
+```
+
 ## 架构一图读懂
 
 ```text
@@ -269,19 +311,21 @@ grovefs web --control-server 127.0.0.1:50054 \
 
 ## 当前开发版聚焦
 
-当前源码版本为 **Cargo 0.1.0**，master 重点能力包括：manager 统一挂载引导、五页 Web 管理台、远程治理面、多 meta-server 分片、PG 连接池弹性，以及实验性 treedb 后端。完整发布记录请以 [Releases](https://github.com/TechWander/GroveFS/releases) 为准；README 不复制完整变更历史。
+当前源码版本为 **Cargo 0.1.0**，master 重点能力包括：manager 统一挂载引导、五页 Web 管理台、远程治理面、多 meta-server 分片、PG 连接池弹性，以及实验性 treedb 后端。完整发布记录请以 [Releases](https://github.com/TechWander/GroveFS/releases) 和 [CHANGELOG.md](CHANGELOG.md) 为准；README 不复制完整变更历史。
 
 ## 社区与贡献
 
 - **报告问题**：[GitHub Issues](https://github.com/TechWander/GroveFS/issues) · [Gitee Issues](https://gitee.com/techwanderer/grovefs/issues)
 - **提交建议**：请附操作系统、GroveFS 版本、完整命令、最小复现步骤和相关日志；涉及数据安全的日志请先脱敏。
-- **开发与测试**：阅读 [USAGE.md 的扩展开发章节](USAGE.md#16-内部机制速览与扩展开发改代码的读者)，并运行 `cargo fmt`、`cargo clippy`、`cargo test` 和文档检查。
-- **行为准则**：保持尊重、具体、可复现；安全漏洞请勿公开附带密钥、token 或用户数据。
+- **开发与测试**：阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 和 [USAGE.md 的扩展开发章节](USAGE.md#16-内部机制速览与扩展开发改代码的读者)，并运行构建、测试和文档检查。
+- **行为准则**：保持尊重、具体、可复现；安全漏洞请按 [SECURITY.md](SECURITY.md) 私下报告，不要公开密钥、token 或用户数据。
 
 项目采用 [Apache License 2.0](LICENSE)。
 
 ## Star History
 
 [![Star History Chart](https://api.star-history.com/svg?repos=TechWander/GroveFS&type=Date)](https://star-history.com/#TechWander/GroveFS&Date)
+
+Star History 使用公开 SVG API，无需额外配置；若遇到限流，可改用 star-history CLI 生成静态 SVG。
 
 **如果 GroveFS 帮到了你，点个 Star 是最好的支持。**

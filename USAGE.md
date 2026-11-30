@@ -1854,7 +1854,7 @@ $Y manager status --server 10.0.0.9:50055 --deployment prod --join-key-file /etc
 
 **故障边界**:杀掉 manager,已有挂载读写照旧(数据面从不经它);受影响的是**新挂载**,它们会 fail-closed。声明存在 `<state-dir>/manager/deployments.json`,`serve` 每次请求前 stat 一次 mtime、变了才重读,所以 `define` 是一条独立的短命令(无需 daemon 侧凭据、无需重启),manager 重启也无需重新 define。**拓扑代价**:多一个需被「所有节点 + 所有客户端」可达的监听端口(与 meta/data 面分端口,跨机要单独放行),流量量级是每节点每 ~30s 一问一答 + 每次挂载一问一答;延迟代价 = 每次挂载 +1 次 TCP 往返 + 一次本地 HMAC-SHA256 验签,IO 路径增量 0。
 
-HMAC 是对称的——能验签的客户端也能签,这条强度上限、被 DAC 削掉的部分、以及全部否决项与残余风险见 [`docs/adr/0001-manager.md`](adr/0001-manager.md);端到端断言见 `.build-bin/test_manager.sh`(§0–§10)。
+HMAC 是对称的——能验签的客户端也能签,这条强度上限、被 DAC 削掉的部分、以及全部否决项与残余风险见 [`docs/adr/0001-manager.md`](docs/adr/0001-manager.md);端到端断言见 `.build-bin/test_manager.sh`(§0–§10)。
 
 ---
 
