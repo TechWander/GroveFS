@@ -2836,7 +2836,7 @@ fn start_keyed(name: &str, ring: &str, control: &str, key: &str, meta: String, c
         .prefix("grovefs_shard_")
         .tempdir()
         .unwrap();
-    let mut srv = MetaServer::new(&meta, dir.path())
+    let srv = MetaServer::new(&meta, dir.path())
         .with_engine_idle_secs(0)
         .with_control_listen(Some(ctl.clone()))
         .with_sharding(Some(ring.to_string()), Some(name.to_string()), None)

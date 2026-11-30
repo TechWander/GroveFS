@@ -5915,8 +5915,17 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
             // tools/list + tools/call behind a `grovefs apikey` credential. The
             // control plane FOLLOWS the metadata backend: `--meta-store postgres://…`
             // (or `GROVEFS_META_STORE`) binds definitions, keys and the call audit to
-            // the shared `grovefs_control` schema; unset governs the local files.
+            // the shared `grovefs_control` schema; a `treedb://…` URI (in a
+            // treedb-capable build) keeps definitions and keys in the local files and
+            // resolves the view TREES from the engine — the same split a
+            // `meta-server --meta-store treedb://…` runs (see
+            // [`grovefs::mcp::TreedbControlStore`]); unset governs the local SQLite.
             let store = resolve_store(store);
+            // Without the `treedb` feature there is no engine client to speak
+            // to, so keep the refuse-not-downgrade guard; `control_store_for`
+            // would otherwise reject the URI with the generic unknown-scheme
+            // message. A treedb build routes it to the store above instead.
+            #[cfg(not(feature = "treedb"))]
             refuse_treedb_store(store.as_deref(), "grovefs mcp")?;
             grovefs::mcp::serve(
                 db_path.unwrap_or_else(|| base.clone()),

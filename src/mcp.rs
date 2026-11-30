@@ -966,10 +966,232 @@ impl ControlStore for PgControlStore {
     }
 }
 
+/// The treedb control plane: the mirror of a `meta-server --meta-store
+/// treedb://…` run. Its DEFINITIONS, credentials and call audit stay in the
+/// LOCAL SQLite under `base` (treedb has no PG control URI — see
+/// `StoreKind::Treedb::control_uri()` returning `None`), while the PHYSICAL VIEW
+/// TREES live inside the treedb engine at `addrs`. A `meta-server` keeps these
+/// as two objects — `rt.control` (a [`FileControlStore::with_engine_trees`], for
+/// the def plane) plus the `physical_tree_list` / `physical_tree_exists` free
+/// functions branching to the engine — because the server has both in scope.
+/// The MCP entrance routes every governance op through ONE `dyn ControlStore`,
+/// so this type folds the two roles together: definition verbs delegate to the
+/// engine-aware file plane, and every "which trees exist / does this one exist /
+/// open this tree / seed or drop a fork tree" question goes to the engine. The
+/// ten governance tools therefore answer exactly as the server's own verbs do on
+/// the same deployment — trees resolved per engine instance, `.layout` defs and
+/// the `_control/` keys read and written locally.
+#[cfg(feature = "treedb")]
+pub struct TreedbControlStore {
+    /// The local control-plane root (definitions + `_control/` keys & audit).
+    base: PathBuf,
+    /// The def plane: the same file store a treedb `meta-server` runs, with the
+    /// engine-trees flag set so fresh def slots place by lineage off the def
+    /// TEXT (there are no local db files to key the family walk on).
+    defs: FileControlStore,
+    /// Every routed engine address (a comma-list `--meta-store` spreads new
+    /// trees across them by load; existing ones resolve per engine listing).
+    addrs: Vec<String>,
+}
+
+#[cfg(feature = "treedb")]
+impl TreedbControlStore {
+    pub fn new(base: &Path, uri: &str) -> Result<Self, String> {
+        let addrs = crate::treedb_store::parse_addrs(uri)?;
+        Ok(Self {
+            base: base.to_path_buf(),
+            defs: FileControlStore::new(base).with_engine_trees(),
+            addrs,
+        })
+    }
+}
+
+#[cfg(feature = "treedb")]
+impl ControlStore for TreedbControlStore {
+    fn backend(&self) -> &'static str {
+        // The CONTROL plane is the local SQLite, exactly as a treedb
+        // `meta-server` reports it (`rt.control.backend()` == "sqlite"); it is
+        // the TREES that live in the engine, and `tree_backend` below says so.
+        "sqlite"
+    }
+
+    fn describe(&self) -> String {
+        format!(
+            "{} (local files: definitions & keys; view trees in the treedb engine @ {})",
+            self.base.display(),
+            self.addrs.join(", ")
+        )
+    }
+
+    fn tree_backend(&self) -> &'static str {
+        "treedb"
+    }
+
+    fn tree_home_rel(&self, _view: &str) -> String {
+        // Engine trees have no base-relative path to name.
+        String::new()
+    }
+
+    // ---- definition plane: verbatim the engine-aware local file store ----
+
+    fn list_defs(&self) -> Result<Vec<(String, String)>, String> {
+        self.defs.list_defs()
+    }
+
+    fn get_def_raw(&self, name: &str) -> Result<Option<String>, String> {
+        self.defs.get_def_raw(name)
+    }
+
+    fn put_def(&self, name: &str, text: &str) -> Result<(), String> {
+        self.defs.put_def(name, text)
+    }
+
+    fn remove_def(&self, name: &str) -> Result<bool, String> {
+        self.defs.remove_def(name)
+    }
+
+    fn stamp(&self, name: &str) -> Option<String> {
+        self.defs.stamp(name)
+    }
+
+    fn store_for_db_path(&self, _db: &Path) -> Arc<dyn ControlStore> {
+        // A treedb run is bound to its `--meta-dir` root and its engine
+        // addresses; a per-call `db_path` cannot re-point the engine, so it is
+        // ignored (reported honestly in the tool result rather than silently
+        // reading another store), matching the PG store's contract.
+        Arc::new(Self {
+            base: self.base.clone(),
+            defs: FileControlStore::new(&self.base).with_engine_trees(),
+            addrs: self.addrs.clone(),
+        })
+    }
+
+    // ---- tree plane: every question goes to the engine ----
+
+    fn list_physical(&self) -> Result<Vec<String>, String> {
+        // Union across the instances the spec routes to: a view's tree exists on
+        // exactly one of them, and `view list` must show every tree, not only
+        // the first instance's. This is `physical_tree_list`'s treedb branch.
+        crate::treedb_store::list_views_all(&self.addrs)
+    }
+
+    fn has_physical(&self, name: &str) -> Result<bool, String> {
+        // A duplicated name (Err) is not possible here: `find_tree_home` only
+        // errors on a transport failure, and answers `Ok(Some(addr))` when the
+        // name lives on one instance. `Ok(None)` = no tree anywhere in the set.
+        Ok(crate::treedb_store::find_tree_home(&self.addrs, name)?.is_some())
+    }
+
+    fn has_fork_tree(&self, name: &str) -> Result<bool, String> {
+        // Under treedb a fork owns an independent ENGINE tree (seeded by
+        // `create_fork_tree`), so "does this fork's tree still exist" is the
+        // same engine question as `has_physical`.
+        self.has_physical(name)
+    }
+
+    fn create_fork_tree(
+        &self,
+        base: &str,
+        name: &str,
+        seed: bool,
+    ) -> Result<crate::meta::ForkStats, String> {
+        // An engine-side duplicate is the honest refusal: the file store's
+        // duplicate gates all key on local db files, which this backend has
+        // none of. The fork seeds on its BASE's instance (the cross-instance
+        // refusal the PG tier's graft gate encodes); `has_physical` already
+        // proved the base lives somewhere in the routing set. Mirrors the
+        // server's `StoreKind::Treedb` fork branch verbatim.
+        if crate::treedb_store::find_tree_home(&self.addrs, name)?.is_some() {
+            return Err(format!("view '{name}' already exists in treedb — remove it first"));
+        }
+        if seed {
+            let home = crate::treedb_store::find_tree_home(&self.addrs, base)?
+                .ok_or_else(|| format!("no base tree '{base}' in the treedb instances"))?;
+            crate::treedb_store::copy_tree(base, name, &home)
+                .map_err(|e| format!("treedb fork seed: {e}"))
+        } else {
+            // A writable open creates the (empty) view — the same "the store
+            // owns its tree" contract as `view create`.
+            let home = crate::treedb_store::plan_placement(&self.addrs, name).addr;
+            let dst = crate::treedb_store::TreedbStore::open(&home, name, false)
+                .map_err(|e| format!("treedb fork create: {e}"))?;
+            drop(dst);
+            Ok(crate::meta::ForkStats { nodes: 0, blobs: 0 })
+        }
+    }
+
+    fn graft_tree(
+        &self,
+        _dst: &str,
+        _src: &str,
+        _items: &[crate::meta::GraftItem],
+        _dest: &str,
+        _skip_existing: bool,
+    ) -> Result<crate::meta::GraftStats, String> {
+        // A curated subset copy has no engine primitive here: `copy_tree` only
+        // replays a WHOLE tree (that is what `create_fork_tree` seeds with), and
+        // the file store's `graft_view` scans local db files this backend has
+        // none of. A `meta-server` reaches graft through the same file store, so
+        // it cannot curate an engine tree either — refuse honestly and name the
+        // entrance that owns the bytes rather than half-grafting.
+        Err(
+            "graft of a curated subset is not supported for treedb:// trees from this entrance: \
+             the engine seeds whole-tree forks only (`fork_view`)"
+                .to_string(),
+        )
+    }
+
+    fn destroy_fork_tree(&self, name: &str) {
+        // The definition write failed, so the just-seeded engine tree is
+        // unreferenced: drop it on whichever instance holds it. Best effort by
+        // contract (nothing to roll back is not an error).
+        if let Ok(Some(home)) = crate::treedb_store::find_tree_home(&self.addrs, name) {
+            let _ = crate::treedb_store::TreedbStore::drop_view(&home, name);
+        }
+    }
+
+    fn drop_fork_tree(&self, name: &str) -> Result<(), String> {
+        // The def is already gone (`remove_def` ran first); drop the engine tree
+        // on whichever instance actually holds it. No tree anywhere is not an
+        // error — the file arm only fails on a real unlink, not a gone tree.
+        if let Some(home) = crate::treedb_store::find_tree_home(&self.addrs, name)? {
+            crate::treedb_store::TreedbStore::drop_view(&home, name)
+                .map_err(|e| format!("cannot drop treedb view '{name}' at {home}: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn open_ro_view(&self, view: &str) -> Result<Arc<dyn MetaProvider>, String> {
+        // A read-only probe must never create anything: `TreedbStore::open(_, _,
+        // true)` only looks the view up and fails if it is absent, so a typo in
+        // `list_view_tree` cannot mint a phantom engine view. Resolve the
+        // instance that owns the tree, then open it read-only through the same
+        // `MetaProvider` a mount walks.
+        let home = crate::treedb_store::find_tree_home(&self.addrs, view)?
+            .ok_or_else(|| {
+                format!(
+                    "no metadata tree for view '{view}' (treedb engine @ {}) — list_view_tree walks this store's own backend; a remote tree not reachable from here is not",
+                    self.addrs.join(", ")
+                )
+            })?;
+        crate::treedb_store::TreedbStore::open(&home, view, true)
+            .map(|p| -> Arc<dyn MetaProvider> { Arc::new(p) })
+            .map_err(|e| format!("cannot open view '{view}' from the treedb engine at {home}: {e}"))
+    }
+
+    fn base_tree_missing_note(&self, _view: &str) -> Result<Option<String>, String> {
+        // The tree is an engine object, not a local db file; this process has
+        // nothing local to miss, so never warn (matching the PG store).
+        Ok(None)
+    }
+}
+
 /// Build the control-plane store for a metadata backend selection: `None` /
 /// `"sqlite"` → the local file store under `base`; a `postgres[ql]://` URI →
-/// the shared PG control tables. Any other `scheme://` URI is refused rather
-/// than silently served from local files. Same URI grammar as `meta-server --meta-store`.
+/// the shared PG control tables; a `treedb://` URI (in a treedb-capable build)
+/// → the local file def plane plus the engine for its trees. Any other
+/// `scheme://` URI is refused rather than silently served from local files.
+/// Same URI grammar as `meta-server --meta-store`.
 pub fn control_store_for(
     base: &Path,
     store_uri: Option<&str>,
@@ -979,6 +1201,15 @@ pub fn control_store_for(
         // [`crate::pg_store::is_pg_store`] for why `file:` is PG by contract).
         Some(u) if crate::pg_store::is_pg_store(u) => {
             PgControlStore::new(u).map(|s| Arc::new(s) as Arc<dyn ControlStore>)
+        }
+        // `treedb://host:port[,…]` — a treedb-capable build drives the engine
+        // for its trees while definitions/keys stay local (see
+        // [`TreedbControlStore`]). Without the feature there is no engine
+        // client to speak to, so the arm below keeps the refuse-not-downgrade
+        // rule and the URI is rejected exactly like an unknown scheme.
+        #[cfg(feature = "treedb")]
+        Some(u) if crate::treedb_store::is_treedb_store(u) => {
+            TreedbControlStore::new(base, u).map(|s| Arc::new(s) as Arc<dyn ControlStore>)
         }
         Some(u) if u.contains("://") => Err(format!(
             "`{u}` is not a --meta-store scheme GroveFS supports: the control plane lives in local SQLite files or PostgreSQL (`postgres://…`)"
