@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 780" role="img" aria-labelledby="title desc">
+  <title id="title">GroveFS mount bootstrap sequence</title>
+  <desc id="desc">A POSIX application asks the FUSE mount client to mount a view. The client requests a signed roster from manager, verifies it, connects to meta-server and data-server, and then serves ordinary POSIX file IO.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
+    </marker>
+    <marker id="arrowBlue" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrowGreen" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#059669"/>
+    </marker>
+    <style>
+      .bg { fill: #ffffff; stroke: #e2e8f0; }
+      .box { fill: #f8fafc; stroke: #94a3b8; stroke-width: 1.5; }
+      .box-blue { fill: #eff6ff; stroke: #2563eb; stroke-width: 1.5; }
+      .box-green { fill: #ecfdf5; stroke: #059669; stroke-width: 1.5; }
+      .box-amber { fill: #fffbeb; stroke: #d97706; stroke-width: 1.5; }
+      .lifeline { stroke: #cbd5e1; stroke-width: 1.5; stroke-dasharray: 6 6; }
+      .flow { fill: none; stroke: #475569; stroke-width: 2; marker-end: url(#arrow); }
+      .flow-blue { fill: none; stroke: #2563eb; stroke-width: 2; marker-end: url(#arrowBlue); }
+      .flow-green { fill: none; stroke: #059669; stroke-width: 2; marker-end: url(#arrowGreen); }
+      .title { fill: #0f172a; font-size: 20px; font-weight: 700; text-anchor: middle; dominant-baseline: middle; }
+      .label { fill: #334155; font-size: 15px; text-anchor: middle; dominant-baseline: middle; }
+      .step { fill: #0f172a; font-size: 14px; font-weight: 600; text-anchor: middle; dominant-baseline: middle; }
+      .note { fill: #475569; font-size: 13px; text-anchor: middle; dominant-baseline: middle; }
+      text { font-family: Inter, "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="8" y="8" width="1184" height="764" rx="20"/>
+
+  <text class="title" x="600" y="30">挂载引导：manager 只参与 bootstrap，文件 IO 直连 meta/data</text>
+
+  <line class="lifeline" x1="110" y1="105" x2="110" y2="710"/>
+  <line class="lifeline" x1="350" y1="105" x2="350" y2="710"/>
+  <line class="lifeline" x1="590" y1="105" x2="590" y2="710"/>
+  <line class="lifeline" x1="830" y1="105" x2="830" y2="710"/>
+  <line class="lifeline" x1="1070" y1="105" x2="1070" y2="710"/>
+
+  <rect class="box" x="35" y="48" width="150" height="58" rx="12"/>
+  <text class="title" x="110" y="77">应用 / POSIX</text>
+
+  <rect class="box-blue" x="255" y="48" width="190" height="58" rx="12"/>
+  <text class="title" x="350" y="77">mount / FUSE</text>
+
+  <rect class="box-amber" x="495" y="48" width="190" height="58" rx="12"/>
+  <text class="title" x="590" y="77">manager</text>
+
+  <rect class="box-green" x="725" y="48" width="210" height="58" rx="12"/>
+  <text class="title" x="830" y="77">meta-server</text>
+
+  <rect class="box-green" x="965" y="48" width="210" height="58" rx="12"/>
+  <text class="title" x="1070" y="77">data-server</text>
+
+  <path class="flow" d="M110 150 H350"/>
+  <text class="step" x="230" y="136">1. 发起挂载</text>
+
+  <path class="flow" d="M350 220 H590"/>
+  <text class="step" x="470" y="206">2. 请求 roster</text>
+
+  <path class="flow-blue" d="M590 290 H350"/>
+  <text class="step" x="470" y="276">3. 签名 roster</text>
+
+  <path class="flow-blue" d="M350 360 C300 360 300 395 350 395"/>
+  <text class="step" x="455" y="372">4. 验签并解析地址</text>
+
+  <path class="flow" d="M350 450 H830"/>
+  <text class="step" x="590" y="436">5. M_OPEN(view, credentials)</text>
+
+  <path class="flow-green" d="M830 510 H350"/>
+  <text class="step" x="590" y="496">ready，或 E_SHARD + 实际 home</text>
+
+  <path class="flow" d="M350 570 H1070"/>
+  <text class="step" x="710" y="556">6. OP_OPEN / 数据准入</text>
+
+  <path class="flow-green" d="M1070 630 H350"/>
+  <text class="step" x="710" y="616">ready</text>
+
+  <path class="flow" d="M350 690 H110"/>
+  <text class="step" x="230" y="676">7. 挂载完成</text>
+
+  <text class="note" x="600" y="742">后续标准 POSIX IO：元数据 RPC → meta-server，数据 RPC → data-server</text>
+</svg>

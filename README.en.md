@@ -63,59 +63,21 @@ The ports below are **example ports** used consistently in this README. They are
 
 A roster is a manager-signed deployment membership document containing meta/data addresses, an epoch, and an expiry; clients use the roster key to verify it.
 
-```mermaid
-sequenceDiagram
-  autonumber
-  participant App as Application / POSIX
-  participant FUSE as mount / FUSE
-  participant Mgr as manager
-  participant Meta as meta-server
-  participant Data as data-server
+The diagrams use repository-local SVG files and do not depend on the Mermaid runtime, so they render on GitHub, Gitee, and common IDE previews.
 
-  App->>FUSE: Start a mount
-  FUSE->>Mgr: Request roster for deployment
-  Mgr-->>FUSE: Signed roster (meta/data addresses, epoch, expiry)
-  FUSE->>FUSE: Verify signature and resolve meta/data addresses
-  FUSE->>Meta: M_OPEN(view, credentials)
-  Meta-->>FUSE: ready, or E_SHARD + actual home
-  FUSE->>Data: OP_OPEN / data admission
-  Data-->>FUSE: ready
-  FUSE-->>App: Mount ready
-  App->>FUSE: Standard POSIX file IO
-  FUSE->>Meta: Metadata RPC
-  FUSE->>Data: Data RPC
-```
+![Mount bootstrap: the client requests a signed roster from manager, then connects directly to meta-server and data-server](assets/mount-bootstrap.svg)
 
 Key point: manager participates only in mount bootstrap and never proxies file reads or writes. A manager restart or outage does not interrupt an established mount, but new mounts fail closed.
 
-<!-- Release asset pending: assets/mount-bootstrap.svg. Once available, replace the Mermaid diagram with a static SVG. The current diagram renders directly. -->
+<!-- The diagram uses a repository-local SVG; replace the same file directly for branded artwork. -->
 
 ### Single-host development topology
 
 The single-host tier still runs four independent processes: manager handles mount bootstrap only, meta-server owns authoritative metadata, data-server owns bytes, and mount presents the directory tree to applications through FUSE.
 
-<!-- Release asset pending: assets/topology-single-host.svg. Once available, replace the Mermaid diagram with a static SVG. The current diagram renders directly. -->
+<!-- The diagram uses a repository-local SVG; replace the same file directly for branded artwork. -->
 
-```mermaid
-flowchart LR
-  App["POSIX applications"]
-
-  subgraph Host["One Linux host"]
-    Mgr["manager<br/>:50055"]
-    Mount["mount<br/>FUSE client"]
-    Meta["meta-server<br/>:50110"]
-    Data["data-server<br/>:50100"]
-    Sqlite[("SQLite<br/>one DB per view")]
-    Blocks[("block objects")]
-  end
-
-  App <-->|"FUSE"| Mount
-  Mgr -. "signed roster" .-> Mount
-  Mount <-->|"Metadata RPC"| Meta
-  Mount <-->|"Data RPC"| Data
-  Meta --- Sqlite
-  Data --- Blocks
-```
+![Single-host development topology: manager, meta-server, data-server, and mount run as four processes on one Linux host](assets/topology-single-host.svg)
 
 ## Quick start in 5 minutes
 
@@ -268,6 +230,12 @@ This is an unauthenticated loopback demo. Before exposing the services, enable a
 
 All three deployment tiers share the same client protocol and mount command. The differences are in server topology, metadata backend, and operational model.
 
+### Choosing a deployment tier
+
+- For single-host feature validation, CI, or local development, choose **Single-host development**.
+- For one meta-server plus multiple data-servers with no database operations, choose **Distributed SQLite**.
+- For multiple meta-server shards, centralized governance, and database-level HA, choose **PostgreSQL production**.
+
 ### Deployment tier comparison
 
 | Dimension | Single-host development | Distributed SQLite | PostgreSQL production |
@@ -303,46 +271,9 @@ Expected: `--help` lists subcommands such as `mount`, `manager`, `meta-server`, 
 
 The diagram below uses the PostgreSQL production tier: manager issues rosters centrally; two meta-servers serve different view shards; two data-servers form the stripe member set; clients connect directly to meta/data after receiving a roster.
 
-<!-- Release asset pending: assets/topology-distributed.svg. Once available, replace the Mermaid diagram with a static SVG. The current diagram renders directly. -->
+<!-- The diagram uses a repository-local SVG; replace the same file directly for branded artwork. -->
 
-```mermaid
-flowchart LR
-  subgraph Clients["Clients"]
-    C1["mount · FUSE"]
-    C2["mount · FUSE"]
-  end
-
-  subgraph Bootstrap["Central bootstrap"]
-    M["manager<br/>:50055<br/>signed roster"]
-  end
-
-  subgraph Metadata["Metadata shards"]
-    M1["meta-server m1<br/>:50110 / :50111"]
-    M2["meta-server m2<br/>:50110 / :50111"]
-  end
-
-  subgraph Data["Data stripe"]
-    D1["data-server 0<br/>:50100"]
-    D2["data-server 1<br/>:50100"]
-  end
-
-  PG[("PostgreSQL<br/>grovefs_control<br/>+ per-view schemas")]
-
-  C1 -. "1. Fetch signed roster" .-> M
-  C2 -. "1. Fetch signed roster" .-> M
-  M -. "meta/data addresses" .-> C1
-  M -. "meta/data addresses" .-> C2
-
-  C1 -->|"2. Metadata RPC"| M1
-  C2 -->|"2. Metadata RPC"| M2
-  C1 -->|"3. Data RPC / stripe"| D1
-  C1 -->|"3. Data RPC / stripe"| D2
-  C2 -->|"3. Data RPC / stripe"| D1
-  C2 -->|"3. Data RPC / stripe"| D2
-
-  M1 <-->|"Shared control plane / placement"| PG
-  M2 <-->|"Shared control plane / placement"| PG
-```
+![Distributed PostgreSQL production topology: central manager bootstrap, multiple meta-server shards, and multiple striped data-servers](assets/topology-distributed.svg)
 
 Sharding and high availability solve different problems: sharding lets different meta-servers serve different views; HA fails one view over between primary and standby. They can be combined, but neither replaces the other.
 
@@ -540,6 +471,17 @@ Notes:
 - Enable a token or API key; expose the management and data planes only to trusted networks.
 - Supervise services with systemd, `Restart=on-failure`, and a reasonable `LimitNOFILE`.
 - For SQLite HA, configure third-party arbitration with `--witness`; when using multiple witnesses, choose an odd count so a stable majority is possible. For PostgreSQL HA, use the database's own replication and recovery mechanisms.
+
+### Troubleshooting
+
+| Symptom | Check first |
+| --- | --- |
+| The architecture diagram reports a rich-display rendering failure | This README now uses repository-local SVG files. If it still fails, confirm that the Markdown preview allows local images, or open `assets/*.svg` directly. |
+| mount reports roster signature verification failure | `--roster-key-file` must belong to the manager that issued the roster; securely redistribute `roster.key`. |
+| mount reports connection refused or timeout | Use `manager status` to confirm `registered: true`, then verify that every `--advertise-addr` exactly matches `manager define`. |
+| A striped mount fails while some data-servers are healthy | A roster is a declared set; start every member listed in `manager define --data`, or remove retired members from the declaration. |
+| FUSE reports a permission error | Check `/dev/fuse`, `fusermount`/`fusermount3`, and mountpoint permissions. |
+| PostgreSQL view creation fails | Check that the view name is at most 25 bytes, the role has `CREATE`/`CONNECT`, and `GROVEFS_META_STORE` is loaded. |
 
 ## Usage examples
 

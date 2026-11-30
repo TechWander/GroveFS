@@ -63,59 +63,21 @@ hello from GroveFS
 
 roster 是 manager 签发的部署成员清单，包含 meta/data 地址、epoch 和有效期；客户端使用 roster key 验签。
 
-```mermaid
-sequenceDiagram
-  autonumber
-  participant App as 应用 / POSIX
-  participant FUSE as mount / FUSE
-  participant Mgr as manager
-  participant Meta as meta-server
-  participant Data as data-server
+架构图使用仓库内 SVG，不依赖 Mermaid 运行时；GitHub、Gitee 与常见 IDE 预览均可显示。
 
-  App->>FUSE: 发起挂载
-  FUSE->>Mgr: 按 deployment 请求 roster
-  Mgr-->>FUSE: 签名 roster（meta/data 地址、epoch、有效期）
-  FUSE->>FUSE: 验签并解析 meta/data 地址
-  FUSE->>Meta: M_OPEN(view, credentials)
-  Meta-->>FUSE: ready，或 E_SHARD + 实际 home
-  FUSE->>Data: OP_OPEN / 数据准入
-  Data-->>FUSE: ready
-  FUSE-->>App: 挂载完成
-  App->>FUSE: 标准 POSIX 文件 IO
-  FUSE->>Meta: 元数据 RPC
-  FUSE->>Data: 数据 RPC
-```
+![挂载引导流程：客户端向 manager 请求签名 roster，再直连 meta-server 与 data-server](assets/mount-bootstrap.svg)
 
 关键点：manager 只参与挂载引导，不代理文件读写；已经建立的挂载不会因 manager 重启或宕机而中断，但新挂载会 fail-closed。
 
-<!-- 发布素材待就位：assets/mount-bootstrap.svg。就位后可用静态 SVG 替换上方 Mermaid；当前流程图可直接渲染。 -->
+<!-- 架构图已使用仓库内 SVG；如需品牌化，可直接替换同名文件。 -->
 
 ### 单机开发拓扑
 
 单机档仍然是四个独立进程：manager 只负责挂载引导，meta-server 管理权威元数据，data-server 管理字节，mount 通过 FUSE 向应用呈现目录树。
 
-<!-- 发布素材待就位：assets/topology-single-host.svg。就位后可用静态 SVG 替换下方 Mermaid；当前图可直接渲染。 -->
+<!-- 架构图已使用仓库内 SVG；如需品牌化，可直接替换同名文件。 -->
 
-```mermaid
-flowchart LR
-  App["POSIX 应用"]
-
-  subgraph Host["单台 Linux 主机"]
-    Mgr["manager<br/>:50055"]
-    Mount["mount<br/>FUSE 客户端"]
-    Meta["meta-server<br/>:50110"]
-    Data["data-server<br/>:50100"]
-    Sqlite[("SQLite<br/>每视图一个 DB")]
-    Blocks[("对象块")]
-  end
-
-  App <-->|"FUSE"| Mount
-  Mgr -. "签名 roster" .-> Mount
-  Mount <-->|"元数据 RPC"| Meta
-  Mount <-->|"数据 RPC"| Data
-  Meta --- Sqlite
-  Data --- Blocks
-```
+![单机开发拓扑：manager、meta-server、data-server 与 mount 四个进程运行在同一台 Linux 主机](assets/topology-single-host.svg)
 
 ## 5 分钟快速上手
 
@@ -268,6 +230,12 @@ kill "$META" "$DATA" "$MGR" 2>/dev/null || true
 
 三档部署共享同一套客户端协议和挂载命令，区别主要在服务端拓扑、元数据后端和运维方式。
 
+### 部署选型建议
+
+- 只在单机验证功能、CI 或开发调试：选择**单机开发**。
+- 一台 meta-server 加多台 data-server，希望零数据库运维：选择 **SQLite 分布式**。
+- 需要多 meta-server 分片、集中治理和数据库级 HA：选择 **PostgreSQL 生产**。
+
 ### 三档部署对比
 
 | 维度 | 单机开发 | SQLite 分布式 | PostgreSQL 生产 |
@@ -303,46 +271,9 @@ docker run grovefs:local --help
 
 下图以 PostgreSQL 生产档为例：manager 集中签发 roster；两台 meta-server 服务不同视图分片；两台 data-server 组成条带成员集；客户端拿到 roster 后直连 meta/data。
 
-<!-- 发布素材待就位：assets/topology-distributed.svg。就位后可用静态 SVG 替换下方 Mermaid；当前图可直接渲染。 -->
+<!-- 架构图已使用仓库内 SVG；如需品牌化，可直接替换同名文件。 -->
 
-```mermaid
-flowchart LR
-  subgraph Clients["客户端 / Clients"]
-    C1["mount · FUSE"]
-    C2["mount · FUSE"]
-  end
-
-  subgraph Bootstrap["集中引导"]
-    M["manager<br/>:50055<br/>签名 roster"]
-  end
-
-  subgraph Metadata["元数据分片"]
-    M1["meta-server m1<br/>:50110 / :50111"]
-    M2["meta-server m2<br/>:50110 / :50111"]
-  end
-
-  subgraph Data["数据条带"]
-    D1["data-server 0<br/>:50100"]
-    D2["data-server 1<br/>:50100"]
-  end
-
-  PG[("PostgreSQL<br/>grovefs_control<br/>+ per-view schemas")]
-
-  C1 -. "1. 获取签名 roster" .-> M
-  C2 -. "1. 获取签名 roster" .-> M
-  M -. "meta/data 地址" .-> C1
-  M -. "meta/data 地址" .-> C2
-
-  C1 -->|"2. 元数据 RPC"| M1
-  C2 -->|"2. 元数据 RPC"| M2
-  C1 -->|"3. 数据 RPC / 条带"| D1
-  C1 -->|"3. 数据 RPC / 条带"| D2
-  C2 -->|"3. 数据 RPC / 条带"| D1
-  C2 -->|"3. 数据 RPC / 条带"| D2
-
-  M1 <-->|"共享控制面 / 放置表"| PG
-  M2 <-->|"共享控制面 / 放置表"| PG
-```
+![PostgreSQL 分布式生产拓扑：manager 集中引导，多 meta-server 分片，多 data-server 条带](assets/topology-distributed.svg)
 
 分片与高可用是两件事：分片让不同 meta-server 服务不同视图；HA 让同一视图在主备之间切换。二者可以组合，但不能互相替代。
 
@@ -540,6 +471,17 @@ grovefs mount --view team --mountpoint /mnt/team \
 - 启用 token 或 API key；管理面与数据面仅对受信网段开放。
 - 用 systemd 托管服务，设置 `Restart=on-failure` 和合理的 `LimitNOFILE`。
 - SQLite HA 部署配置 `--witness` 第三方仲裁；使用多个 witness 时选奇数个，避免偶数票无法形成稳定多数派。PostgreSQL HA 使用数据库自身的复制与恢复机制。
+
+### 常见问题与排障
+
+| 症状 | 优先检查 |
+| --- | --- |
+| 架构图提示富文本渲染失败 | 本文已改用仓库内 SVG；若仍出现，确认 Markdown 预览器允许加载本地图片，或直接打开 `assets/*.svg`。 |
+| mount 提示 roster 签名验证失败 | `--roster-key-file` 必须对应签发 roster 的 manager；重新安全分发 `roster.key`。 |
+| mount 提示连接拒绝或超时 | 用 `manager status` 确认节点 `registered: true`，并核对 `--advertise-addr` 与 `manager define` 完全一致。 |
+| 条带挂载失败，但部分 data-server 正常 | roster 是声明集；启动 `manager define --data` 中列出的全部成员，或从声明中移除退役成员。 |
+| FUSE 报权限错误 | 检查 `/dev/fuse`、`fusermount`/`fusermount3` 和挂载点权限。 |
+| PostgreSQL 视图创建失败 | 检查视图名不超过 25 字节、数据库角色具备 `CREATE`/`CONNECT`，且 `GROVEFS_META_STORE` 已加载。 |
 
 ## 使用示例
 
