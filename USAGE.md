@@ -2818,9 +2818,9 @@ HA 拓扑滚动升级(写不中断,切换瞬间除外):
 # 3) 升级旧主并以 standby 角色拉起 → 见高 epoch 自动降级,回到初始形态
 ```
 
-> 版本一致要求:线协议是自定义帧且**不带版本号**——兼容完全取决于 `M_OPEN` 确认包的能力字节宽度与解析宽严。该包固定携带三个能力字节(只读 / 可分页 / 内容只读)。新客户端严格校验三字节齐全,缺任一(对端只发两个字节的早期代)直接报人话错误 `meta-server handshake ack is missing the capability flags — client and server builds must match`,挂载不成立、绝不猜测默认。实测矩阵:三个字节都齐的同代部署(任意方向的 新↔旧 3 字节版)握手一致、读写都通;唯一需提醒的窗口是“两字节时代的旧客户端连当代服务端”——它把确认包按 `get(i).unwrap_or(0)` 宽容解析,会忽略第三个字节(内容只读),因而旧客户端挂载 **fork 视图**时不会在 FUSE 层给出内容只读的 `EROFS`(服务端不 gate 字节流,见 §7)。因此升级顺序:先把所有存储端与服务端升到三字节代,再不要拿两字节代客户端去挂 fork 视图。
+> 版本一致要求:线协议是自定义帧且**不带版本号**——兼容完全取决于 `M_OPEN` 确认包的能力字节宽度与解析宽严。该包固定携带三个能力字节(只读 / 可分页 / 内容只读)。新客户端严格校验三字节齐全,缺任一(对端只发两个字节的早期代)直接报人话错误 `meta-server handshake ack is missing the capability flags — this client is newer than the meta-server: upgrade the meta-server, or mount with a client of that server's own generation`,挂载不成立、绝不猜测默认。实测矩阵:三个字节都齐的同代部署(任意方向的 新↔旧 3 字节版)握手一致、读写都通;唯一需提醒的窗口是“两字节时代的旧客户端连当代服务端”——它把确认包按 `get(i).unwrap_or(0)` 宽容解析,会忽略第三个字节(内容只读),因而旧客户端挂载 **fork 视图**时不会在 FUSE 层给出内容只读的 `EROFS`(服务端不 gate 字节流,见 §7)。因此升级顺序:先把所有存储端与服务端升到三字节代,再不要拿两字节代客户端去挂 fork 视图。
 >
-> 同一条包里三字节之后还追加了**视图定义尾巴**(解析到的视图名、其 base、定义种类),客户端严格校验三段齐全,缺任一段报 `meta-server handshake ack is missing the view-definition tail — client and server builds must match`。这是**有意的 fail-fast**,不是隐性 bug:尾巴只用来在挂载时打印契约(§3.0 第 8 小节的挂载回显),猜一个默认值等于拿“看不见的定义形状”去解释此后每一个 `EROFS`。混跑矩阵因此多一格:**新客户端 × 无尾巴的旧服务端 = 挂载当场失败**(错误信息点名两侧升级动作),**旧客户端 × 新服务端 = 通**(追加式解析,旧端按自己的宽度读完就停,尾巴被忽略)——与上面三字节那条同一条升级纪律:先服务端、后客户端。
+> 同一条包里三字节之后还追加了**视图定义尾巴**(解析到的视图名、其 base、定义种类),客户端严格校验三段齐全,缺任一段报 `meta-server handshake ack is missing the view-definition tail — this client is newer than the meta-server: upgrade the meta-server, or mount with a client of that server's own generation`。这是**有意的 fail-fast**,不是隐性 bug:尾巴只用来在挂载时打印契约(§3.0 第 8 小节的挂载回显),猜一个默认值等于拿“看不见的定义形状”去解释此后每一个 `EROFS`。混跑矩阵因此多一格:**新客户端 × 无尾巴的旧服务端 = 挂载当场失败**(错误信息点名两侧升级动作),**旧客户端 × 新服务端 = 通**(追加式解析,旧端按自己的宽度读完就停,尾巴被忽略)——与上面三字节那条同一条升级纪律:先服务端、后客户端。
 
 > **切换窗口的写重试要求**:stop primary 后到 standby 提升完成(≤3s `PROMOTE_TIMEOUT`)的窗口内,在途/首次的写往返可能失败(`EIO`,或经服务端门禁路径的 `EROFS`/`EPERM`)——这是转接窗口内旧连接失效的正常表现,实测为状态相关(同一操作有时 `rc=0`,耗时 ~0.8s)。调用方对切换窗口内的首次写应带重试(应用级重跑即可,幂等的追加除外——重试前确认上一次未落盘);写不中断的承诺只对切换完成后的新主成立。
 

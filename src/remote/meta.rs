@@ -845,7 +845,9 @@ impl RemoteMeta {
                                 let Some(&[ro, paged, content_ro]) = data.get(..3) else {
                                     return Err(io::Error::new(
                                         io::ErrorKind::InvalidData,
-                                        "meta-server handshake ack is missing the capability flags — client and server builds must match",
+                                        "meta-server handshake ack is missing the capability flags — this client is \
+                                         newer than the meta-server: upgrade the meta-server, or mount with a client of \
+                                         that server's own generation",
                                     ));
                                 };
                                 // [0] view is DERIVED (read-only) or the key is
@@ -872,7 +874,9 @@ impl RemoteMeta {
                                     _ => {
                                         return Err(io::Error::new(
                                             io::ErrorKind::InvalidData,
-                                            "meta-server handshake ack is missing the view-definition tail — client and server builds must match",
+                                            "meta-server handshake ack is missing the view-definition tail — this \
+                                             client is newer than the meta-server: upgrade the meta-server, or mount \
+                                             with a client of that server's own generation",
                                         ))
                                     }
                                 };
@@ -1621,6 +1625,40 @@ mod shard_follow_tests {
         proto::put_key(&mut b, view);
         proto::put_key(&mut b, "physical");
         b
+    }
+
+    /// The mixed-version window is where these two errors get read by an operator
+    /// at 2am. Each one already names WHICH field of the ack was missing — what it
+    /// has to name as well is WHICH SIDE is behind and what to do about it, because
+    /// USAGE §12.4 promises exactly that ("先服务端、后客户端"). A bare "builds
+    /// must match" leaves the upgrade order to guessing, and the two directions are
+    /// not symmetric: only the client can be the newer one here, since a server of
+    /// this generation writes all six fields unconditionally (`server_ext.rs`,
+    /// `let mut ack = vec![client_ro, paged_cap, content_ro]` then three
+    /// `put_key`s — the DAC capability is the only optional field, and it is last).
+    #[test]
+    fn a_short_handshake_ack_names_the_side_to_upgrade() {
+        // Flags present, definition tail absent: the server is from before the
+        // tail was appended (the current server writes it unconditionally).
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (a, _h) = stub(hits, || (0, vec![0u8, 1u8, 0u8]));
+        let msg = match RemoteMeta::new_with_creds(&a.to_string(), "v", "", 0, "") {
+            Ok(_) => panic!("a tail-less ack must refuse the mount"),
+            Err(e) => e.to_string(),
+        };
+        assert!(msg.contains("view-definition tail"), "{msg}");
+        assert!(msg.contains("upgrade the meta-server"), "{msg}");
+
+        // One byte short of even the flags: same rule, different field named.
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (b, _h) = stub(hits, || (0, vec![0u8]));
+        let msg = match RemoteMeta::new_with_creds(&b.to_string(), "v", "", 0, "") {
+            Ok(_) => panic!("a flags-short ack must refuse the mount"),
+            Err(e) => e.to_string(),
+        };
+        assert!(msg.contains("capability flags"), "{msg}");
+        assert!(!msg.contains("view-definition tail"), "{msg}");
+        assert!(msg.contains("upgrade the meta-server"), "{msg}");
     }
 
     #[test]
