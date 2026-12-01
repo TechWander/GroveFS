@@ -215,10 +215,12 @@ fn ingest_is_incremental_add_only_and_idempotent_with_watermark_prune() {
         .set_times(FileTimes::new().set_modified(past))
         .unwrap();
 
-    // Additions: one NEW file under sub/, one brand-new top-level dir. sub
-    // keeps its old mtime (a pure content-side view of the pathological case:
-    // the watermark prune cannot see an addition that did not bump a walked
-    // dir — that is exactly what --since trades for a cheap walk).
+    // Additions: one NEW file under sub/, one brand-new top-level dir. sub's
+    // mtime is then REWOUND by hand — the only way to hide an addition from the
+    // prune. A fresh name always moves the mtime of the directory holding it, so
+    // a walk that classifies every directory in the subtree (see
+    // `subtree_changes`) cannot lose an addition that really happened; only a
+    // doctored clock can, and `--full` is the recovery for that.
     fs::write(src.join("sub/new.txt"), b"delta").unwrap();
     fs::File::open(src.join("sub"))
         .unwrap()
@@ -240,7 +242,6 @@ fn ingest_is_incremental_add_only_and_idempotent_with_watermark_prune() {
     let sub = meta.lookup(l.id, "sub").unwrap();
     assert!(meta.lookup(sub.id, "new.txt").is_none(), "pruned subtree is not rescanned");
     assert!(st2.skipped >= 1, "the pruned dir counts as skipped: {st2:?}");
-
     // The SAME re-run at watermark `wm` (both dirs' real mtimes > wm) picks the
     // new file up — the name-skip fallback alone already guarantees no churn.
     fs::File::open(src.join("sub"))
@@ -288,6 +289,55 @@ fn ingest_is_incremental_add_only_and_idempotent_with_watermark_prune() {
     let a = meta.lookup(l.id, "a.txt").unwrap();
     let ka = a.data_ref.clone().unwrap();
     assert_eq!(be.read(&ka, 0, 10).unwrap(), b"alpha");
+}
+
+/// The prune may not trust an ANCESTOR's mtime. Adding a file under `A/B` moves
+/// `B` and leaves `A` exactly as it was — no doctored clocks, this is what an
+/// ordinary copy into a subdirectory of an already-imported tree does — so a run
+/// that skipped `A` because `A.mtime` predates the watermark would drop the new
+/// file without ever reporting a miss.
+#[test]
+fn ingest_prune_still_sees_a_change_deeper_in_the_subtree() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let src = dir.path().join("legacy");
+    fs::create_dir_all(src.join("A/B")).unwrap();
+    fs::write(src.join("A/top.txt"), b"top").unwrap();
+    fs::write(src.join("A/B/bottom.txt"), b"bottom").unwrap();
+
+    let meta = sqlite_store(&home, "alice");
+    let be = LocalBackend::new(&home).unwrap();
+    let mut dirs = seed_dirs(&meta, "/legacy");
+    let mut st = ImportStats::default();
+    // Land the whole tree safely BEFORE the watermark's second, so every
+    // directory here genuinely predates `wm` when run one finishes.
+    std::thread::sleep(Duration::from_millis(1100));
+    grovefs::import::ingest(&meta, &be, &src, "/legacy", &mut dirs, &mut st, None).unwrap();
+    assert_eq!(st.linked + st.copied, 2);
+    let wm = st.watermark.unwrap();
+
+    // Cross the watermark's second, then add ONE file two levels down. `A` is
+    // untouched: only `B`'s mtime moves.
+    std::thread::sleep(Duration::from_millis(1100));
+    fs::write(src.join("A/B/deep.txt"), b"deep").unwrap();
+
+    let mut st2 = ImportStats::default();
+    grovefs::import::ingest(&meta, &be, &src, "/legacy", &mut dirs, &mut st2, Some(wm)).unwrap();
+    let l = meta.lookup(ROOT_INO, "legacy").unwrap();
+    let a = meta.lookup(l.id, "A").unwrap();
+    let b = meta.lookup(a.id, "B").unwrap();
+    let n = meta
+        .lookup(b.id, "deep.txt")
+        .expect("a change below an unchanged ancestor must still land");
+    let k = n.data_ref.clone().unwrap();
+    assert_eq!(be.read(&k, 0, 10).unwrap(), b"deep");
+    assert_eq!(
+        st2.linked + st2.copied,
+        1,
+        "exactly the new file is registered: {st2:?}"
+    );
+    assert_eq!(st2.failed, 0);
 }
 
 #[test]

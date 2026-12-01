@@ -18,11 +18,15 @@
 //! * entries the source has since DELETED are not removed from the view (no delete
 //!   sync) — the safe default for an ingest that must never destroy data;
 //! * `--since` (or a persisted watermark from a prior run) prunes directory
-//!   recursion: a directory whose `mtime` predates the watermark AND already exists
-//!   in the view cannot have gained a new child without its own `mtime` moving
-//!   (a fresh entry bumps its parent dir), so the whole subtree is skipped instead
-//!   of rescanned. Content edits to existing files don't move a dir `mtime` but are
-//!   skipped by the name rule anyway, so the prune stays sound for detecting NEW
+//!   recursion: a subtree is skipped only when EVERY directory inside it still
+//!   predates the watermark. A new entry bumps the mtime of its OWN parent and of
+//!   no ancestor, so `A.mtime` says nothing about `A/B` — pruning on it alone
+//!   drops a newly added file on the floor without ever reporting a miss. The
+//!   directory skeleton is classified once per run (see [`subtree_changes`]), so
+//!   what an incremental run gets to skip is the per-entry work under unchanged
+//!   dirs, never the chance of seeing a new name.
+//!   Content edits to existing files don't move a dir `mtime` but are skipped by
+//!   the name rule anyway, so the prune stays sound for detecting NEW
 //!   names — which is all an add-only ingest promises to pick up.
 
 use std::collections::HashMap;
@@ -134,6 +138,85 @@ pub fn ingest(
     if st.watermark.is_none() {
         st.watermark = Some(epoch_secs(SystemTime::now()));
     }
+    // A pruning walk needs to know about every directory, not just the one it is
+    // looking at, so the skeleton is classified once up front; a full walk never
+    // pays for it.
+    let changes = since.map(|s| {
+        let mut map = ChangeMap::new();
+        subtree_changes(src, s, &mut map);
+        map
+    });
+    ingest_walk(meta, backend, src, in_view, dirs, st, changes.as_ref())
+}
+
+/// Per directory under the walked root: can a name the view has never seen still
+/// be hiding in this subtree?
+pub type ChangeMap = HashMap<PathBuf, bool>;
+
+/// Classify every directory under `src` in one DIRECTORY-ONLY pass: `true` when
+/// some directory in that subtree (the subtree root included) carries an `mtime`
+/// at or after `since`, i.e. when a new name may exist below.
+///
+/// Why the whole skeleton and not just the walked directory's own mtime: a new
+/// entry bumps the mtime of the directory that CONTAINS it, and of that one only.
+/// A file added under `A/B` moves `B` and leaves `A` untouched, so pruning `A` on
+/// `A.mtime` alone silently misses the file — nothing is reported, because the
+/// subtree was never looked at. `A` may be skipped only once every directory below
+/// it is known to predate the watermark.
+///
+/// `mtime >= since` counts as changed, not `> since`: the watermark is the
+/// second-resolution START of the previous run, so an entry created inside that
+/// same second still has to be picked up by the next run.
+///
+/// Only directory mtimes are read, which is what makes this pass cheap: file
+/// counts dominate a source tree, and the expensive part of an import is the
+/// per-file `metadata` + `lookup` (+ object ingest) work being skipped here.
+///
+/// A directory that cannot be stat'd or listed counts as changed: the walk then
+/// descends and reports/counts the failure through its normal path, so an
+/// unverifiable subtree is never hidden behind a prune.
+fn subtree_changes(src: &Path, since: u64, map: &mut ChangeMap) -> bool {
+    let self_new = match std::fs::metadata(src) {
+        Ok(m) => (m.mtime() as u64) >= since,
+        Err(_) => true,
+    };
+    let mut any_new = false;
+    match std::fs::read_dir(src) {
+        Ok(rd) => {
+            for e in rd {
+                // A dropped entry means a directory we could not see at all, so
+                // nothing below it can be claimed unchanged.
+                let Ok(e) = e else {
+                    any_new = true;
+                    continue;
+                };
+                // The same non-following view of the tree the walk uses: a
+                // symlinked directory is never descended into, so it must not
+                // make its parent look changed either.
+                if matches!(e.file_type(), Ok(t) if t.is_dir()) {
+                    any_new |= subtree_changes(&e.path(), since, map);
+                }
+            }
+        }
+        Err(_) => any_new = true,
+    }
+    let changed = self_new || any_new;
+    map.insert(src.to_path_buf(), changed);
+    changed
+}
+
+/// The recursive half of [`ingest`]; `changes` is `Some` exactly when the run is
+/// pruning, and holds the classification of every directory in the source tree.
+#[allow(clippy::too_many_arguments)]
+fn ingest_walk(
+    meta: &dyn MetaProvider,
+    backend: &dyn StorageBackend,
+    src: &Path,
+    in_view: &str,
+    dirs: &mut HashMap<String, i64>,
+    st: &mut ImportStats,
+    changes: Option<&ChangeMap>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut entries: Vec<_> = std::fs::read_dir(src)?
         .filter_map(|e| match e {
             Ok(e) => Some(e),
@@ -162,14 +245,12 @@ pub fn ingest(
         if ty.is_dir() {
             st.dirs += 1;
             let parent_ino = dirs.get(in_view).copied().unwrap_or(ROOT_INO);
-            let mtime = std::fs::metadata(e.path()).map(|m| m.mtime() as u64).ok();
-            // Watermark prune: an already-present dir whose mtime predates the
-            // watermark cannot have gained a new child (a new entry bumps THIS
-            // dir's mtime), so skip the whole subtree instead of rescanning it.
             let already =
                 dirs.contains_key(&child) || meta.lookup(parent_ino, &name).is_some();
-            if let Some(s) = since {
-                if already && mtime.is_some_and(|mt| mt <= s) {
+            if let Some(map) = changes {
+                // Prune the subtree only when NO directory inside it moved since
+                // the watermark; a dir's own mtime proves only its direct level.
+                if already && !map.get(&e.path()).copied().unwrap_or(true) {
                     // Keep the mapped inode so siblings/parents still resolve.
                     if !dirs.contains_key(&child) {
                         if let Some(node) = meta.lookup(parent_ino, &name) {
@@ -181,7 +262,7 @@ pub fn ingest(
                 }
             }
             ensure_dir_soft(meta, &child, dirs)?;
-            ingest(meta, backend, &e.path(), &child, dirs, st, since)?;
+            ingest_walk(meta, backend, &e.path(), &child, dirs, st, changes)?;
         } else if ty.is_file() {
             let parent_ino = *dirs
                 .get(in_view)
