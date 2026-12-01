@@ -273,7 +273,7 @@ impl Counter {
             // replicator tick, not per event — a standing stall advances it once a
             // second or so, which is the point: the rate IS the outage.
             Counter::HaPeerQuiet => "ha peer heartbeat failures",
-            Counter::HaPeerReject => "ha peer frames refused (bad --ha-peer-key tag)",
+            Counter::HaPeerReject => "ha peer frames refused",
             // Sharding (`--shard-ring`): how much of the mount traffic this
             // process did NOT serve, how many management verbs it refused
             // because the tree lives on a peer, and how often the placement
