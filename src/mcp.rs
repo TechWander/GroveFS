@@ -50,7 +50,7 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::apikeys::{ApiKeyStore, AuthedKey};
+use crate::apikeys::{ApiKeyStore, AuthedKey, Scope, KEY_RECHECK};
 use crate::control::{schema_name_for, view_from_schema_name, PgPool};
 use crate::layout::{
     canon, valid_view_name, view_name_error as valid_view_name_error, LayoutMeta, LayoutRules,
@@ -2888,8 +2888,9 @@ fn str_prop(desc: &str) -> Value {
     json!({ "type": "string", "description": desc })
 }
 
-/// The nine exposed tools, in stable order, with self-describing schemas —
-/// an agent reads these descriptions as its whole operating manual.
+/// The whole tool surface, exposed as TEN tools in stable order, with
+/// self-describing schemas — an agent reads these descriptions as its whole
+/// operating manual.
 pub fn tool_defs() -> Value {
     json!([
         {
@@ -3566,6 +3567,12 @@ pub struct Session {
     keys: Option<ApiKeyStore>,
     require_key: bool,
     authed: Option<AuthedKey>,
+    /// Wall-clock at which the authenticated key is re-checked against the
+    /// store, mirroring the `KEY_RECHECK` tick the mount servers and the
+    /// governance port run — so a revoke/`--ttl` reaches THIS live session
+    /// instead of only the next handshake. Meaningful only while `authed` is
+    /// `Some`; initialized to `now` so the first gated call proves liveness.
+    next_key_check: std::time::Instant,
     client_version: Option<String>,
     /// Minimum log level for `notifications/message` frames, as set by
     /// `logging/setLevel` (JSON-RPC/MCP level rank). `None` = logging not
@@ -3672,6 +3679,7 @@ impl Session {
             keys,
             require_key,
             authed,
+            next_key_check: std::time::Instant::now(),
             client_version: None,
             log_min: None,
             pending: Vec::new(),
@@ -3686,6 +3694,10 @@ impl Session {
             match s.authenticate(key) {
                 Ok(a) => {
                     self.authed = Some(a);
+                    // A fresh handshake proves the secret; defer the liveness
+                    // re-check by one window so the next call is not a redundant
+                    // re-read of the row just read here.
+                    self.next_key_check = std::time::Instant::now() + KEY_RECHECK;
                     let _ = s.log_call(
                         self.authed.as_ref(),
                         "initialize",
@@ -3740,19 +3752,54 @@ impl Session {
                 | "resources/read"
                 | "completion/complete"
         );
-        if self.require_key && gated && self.authed.is_none() {
-            if let Some(s) = &self.keys {
-                let subject = audit_subject(method, &params);
-                let _ = s.log_call(
-                    None,
-                    method,
-                    &subject,
-                    false,
-                    "unauthorized: no valid api key",
-                );
+        if self.require_key && gated {
+            // An authenticated session is not trusted for its whole lifetime:
+            // re-verify the credential against the store on the KEY_RECHECK
+            // tick, exactly as the mount servers (`live_state`) and the
+            // governance port (`revalidate_live`) do. Without it a revoked,
+            // disabled or `--ttl`-expired key would keep governing until the
+            // client respawned this process — the one entrance where a revoke
+            // would NOT reach a live session.
+            if self.authed.is_some() && std::time::Instant::now() >= self.next_key_check {
+                let live = match (&self.keys, self.authed.as_ref()) {
+                    (Some(s), Some(a)) => s.is_live(&a.id, Scope::Mcp),
+                    // No local store to consult (a remote plane gates at the
+                    // server, which re-checks per call): nothing to invalidate.
+                    _ => true,
+                };
+                if live {
+                    self.next_key_check = std::time::Instant::now() + KEY_RECHECK;
+                } else {
+                    if let Some(s) = &self.keys {
+                        let subject = audit_subject(method, &params);
+                        let _ = s.log_call(
+                            None,
+                            method,
+                            &subject,
+                            false,
+                            "api key revoked or expired since initialize",
+                        );
+                    }
+                    self.authed = None;
+                    let msg = "authentication failed: this session's api key was revoked, disabled \
+                               or expired since `initialize`; reconnect with a valid key";
+                    return id.map(|id| error_frame(id, -32001, msg.to_string()));
+                }
             }
-            let msg = "authentication required: present a valid apiKey in the initialize params (or export GROVEFS_MCP_API_KEY for the server)";
-            return id.map(|id| error_frame(id, -32001, msg.to_string()));
+            if self.authed.is_none() {
+                if let Some(s) = &self.keys {
+                    let subject = audit_subject(method, &params);
+                    let _ = s.log_call(
+                        None,
+                        method,
+                        &subject,
+                        false,
+                        "unauthorized: no valid api key",
+                    );
+                }
+                let msg = "authentication required: present a valid apiKey in the initialize params (or export GROVEFS_MCP_API_KEY for the server)";
+                return id.map(|id| error_frame(id, -32001, msg.to_string()));
+            }
         }
 
         let resp = handle_request(req, &self.store, &mut self.client_version);
@@ -4913,6 +4960,46 @@ mod tests {
         assert!(calls
             .iter()
             .any(|c| c.method == "initialize" && !c.ok && c.detail.contains("unknown api key id")));
+    }
+
+    /// A revoke (or an elapsed `--ttl`, a disable) must reach a LIVE mcp
+    /// session, not only the next handshake — the invariant the mount servers
+    /// and the governance port already honor via `KEY_RECHECK`, which the MCP
+    /// entrance used to miss by authenticating once at `initialize`.
+    #[test]
+    fn revoked_key_reaches_a_live_session_on_the_recheck_tick() {
+        let home = db();
+        seed_tree(&home, "team");
+        let store = ApiKeyStore::open(&home).unwrap();
+        let (id, key) = store.create("governor").unwrap();
+        let mut sess = Session::new(home.clone(), None, None, None, None, true).unwrap();
+        sess.handle(&json!({"jsonrpc":"2.0","id":1,"method":"initialize",
+                            "params":{"apiKey": key.clone()}}));
+        assert!(sess.authed.is_some());
+        // Admitted while the key is live.
+        assert!(sess
+            .handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
+                .unwrap()["result"]["tools"]
+            .is_array());
+        // Revoke out-of-band, then advance the session's re-check tick as if a
+        // second of traffic had passed (KEY_RECHECK is a wall-clock throttle, so
+        // the test moves the clock rather than sleeping on it).
+        assert!(store.revoke(&id).unwrap());
+        sess.next_key_check = std::time::Instant::now();
+        let gone = sess
+            .handle(&json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}))
+            .unwrap();
+        assert_eq!(gone["error"]["code"], -32001);
+        assert!(gone["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("revoked"));
+        assert!(sess.authed.is_none());
+        // And the closure is auditable.
+        let calls = store.recent_calls(50).unwrap();
+        assert!(calls
+            .iter()
+            .any(|c| !c.ok && c.detail.contains("revoked or expired since initialize")));
     }
 
     #[test]

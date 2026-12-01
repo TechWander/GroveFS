@@ -340,9 +340,16 @@ lines interpolates your own names/paths.
   (`name=… base=… real=… view=… retire=… path=…`) and reduces `rules` to a line
   count (`rules=2L`); `depth`/`max`/`db_path` are not recorded. A refused call
   stores the refusal text (clipped to 200 chars) as its `detail`.
-- Revocation is immediate: after `apikey revoke` that key fails `initialize`
-  authentication on the next connection (verified → the gated methods return
-  `-32001` again and the audit gets `this api key has been revoked`).
+- Revocation reaches a LIVE session, not only the next handshake: after
+  `apikey revoke` the key fails `initialize` on the next connection, AND a
+  session already past the handshake is cut off on its first gated call after the
+  `KEY_RECHECK` (1 s) tick — the same live re-verify (`ApiKeyStore::is_live`,
+  scope `mcp`) the mount servers and the governance port run. A revoked,
+  disabled or `--ttl`-expired key therefore stops governing without waiting for
+  the client to respawn the process. Either way the gated methods return
+  `-32001` and the audit gets a row (`this api key has been revoked` at
+  `initialize`; `api key revoked or expired since initialize` on the live-session
+  re-check).
 - On a `--meta-store postgres://…` server the keys and the audit rows are the PG
   tables `grovefs_control.api_keys` / `grovefs_control.mcp_calls` (mint with
   `grovefs apikey --meta-store <URI> create …`); no local `api_keys.db` is created —
