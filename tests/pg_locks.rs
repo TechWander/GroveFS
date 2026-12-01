@@ -135,3 +135,45 @@ fn pg_whole_file_unlock_still_clears_everything() {
         "a whole-file unlock must leave no row that still blocks [10,90]"
     );
 }
+
+/// `F_GETLK` on a PG-backed mount. The query bound its "do I want a write?" flag
+/// as a `bool` against a parameter declared `$6::bigint`, so `to_sql` refused it
+/// and EVERY call failed — with `.ok()` above it, a broken query looked exactly
+/// like an empty lock table. `fcntl(F_GETLK)` therefore reported
+/// `F_UNLCK` for a range another process demonstrably held.
+#[test]
+fn pg_get_lock_names_the_holder_instead_of_an_empty_range() {
+    let Some(uri) = pg() else {
+        eprintln!("SKIP pg_locks: no PostgreSQL answering {DEFAULT_URI} (set GROVEFS_PG_URI)");
+        return;
+    };
+    let e = open(&uri, "lk4");
+    e.lock_op(ROOT_INO, 1, 10, 20, LockType::Write, 71, S)
+        .unwrap();
+
+    // A writer asking over the held range is told who blocks it, and where.
+    let c = e
+        .get_lock(ROOT_INO, 2, 15, 25, LockType::Write)
+        .expect("a write held over [10,20] must be reported to another writer");
+    assert_eq!((c.start, c.end), (10, 20));
+    assert_eq!((c.ty, c.pid), (LockType::Write, 71));
+
+    // A reader is blocked by that write too, and sees the SAME holder.
+    let c = e
+        .get_lock(ROOT_INO, 3, 15, 25, LockType::Read)
+        .expect("a write also blocks a reader's query");
+    assert_eq!(c.pid, 71);
+
+    // Control: nobody holds [100,110], so the honest answer stays "free" — this
+    // is what makes the two expects above evidence rather than an always-RED.
+    assert!(e.get_lock(ROOT_INO, 4, 100, 110, LockType::Read).is_none());
+    // And a READ holder is invisible to a reader's query but visible to a writer's.
+    e.lock_op(ROOT_INO, 5, 200, 210, LockType::Read, 75, S)
+        .unwrap();
+    assert!(e
+        .get_lock(ROOT_INO, 6, 205, 206, LockType::Read)
+        .is_none());
+    assert!(e
+        .get_lock(ROOT_INO, 6, 205, 206, LockType::Write)
+        .is_some());
+}

@@ -3781,31 +3781,53 @@ impl PgEngine {
         let e = end.min(i64::MAX as u64) as i64;
         let want_write = ty.to_u8() as i64 == 1;
         // Pure read: fan out on the read pool at READ COMMITTED.
-        self.with_read(|c| {
-            c.query(
+        //
+        // `$6` is declared `::bigint`, so it must be BOUND as an integer:
+        // `bool::to_sql` only knows the `bool` type, and passing the flag straight
+        // through made the whole query fail — which the `.ok()` below turned into
+        // the answer "no conflict". Every `F_GETLK` on a PG-backed mount
+        // therefore reported a free range, and the caller's `struct flock` came
+        // back `F_UNLCK` no matter who held the lock.
+        let rows = self.with_read(|c| {
+            Some(c.query(
                 &format!(
                     "SELECT l_start, l_end, ltype, pid FROM {locks}
                      WHERE ino=$1 AND owner<>$2 AND expires_at>=$3 AND l_start<=$4 AND l_end>=$5
                        AND ($6::bigint = 1 OR ltype = 1) LIMIT 1"
                 ),
-                &[&ino, &(owner as i64), &now, &e, &s, &want_write],
-            )
-            .ok()
-            .and_then(|rows| {
-                rows.into_iter().next().map(|r| {
-                    let cs: i64 = r.get(0);
-                    let ce: i64 = r.get(1);
-                    let ct: i64 = r.get(2);
-                    let cp: i64 = r.get(3);
-                    LockConflict {
-                        start: cs.max(0) as u64,
-                        end: ce.max(0) as u64,
-                        ty: LockType::from_u8(ct as u8).unwrap_or(LockType::Read),
-                        pid: cp as u32,
-                    }
-                })
-            })
-        })
+                &[&ino, &(owner as i64), &now, &e, &s, &(want_write as i64)],
+            ))
+        });
+        match rows {
+            Some(Ok(rows)) => rows.into_iter().next().map(|r| {
+                let cs: i64 = r.get(0);
+                let ce: i64 = r.get(1);
+                let ct: i64 = r.get(2);
+                let cp: i64 = r.get(3);
+                LockConflict {
+                    start: cs.max(0) as u64,
+                    end: ce.max(0) as u64,
+                    ty: LockType::from_u8(ct as u8).unwrap_or(LockType::Read),
+                    pid: cp as u32,
+                }
+            }),
+            // The trait's answer type has no room for "I could not ask", so the
+            // distinction can only go to the log. Silence here is what made this
+            // bug last for months: a broken query looked like an empty table.
+            Some(Err(err)) => {
+                eprintln!("pg get_lock({ino}, [{s},{e}]) failed: {err}");
+                None
+            }
+            // Not even a connection: the read lane is gone and the writer pool is
+            // full. Same answer to the caller, different line in the log, because
+            // the two need different fixes.
+            None => {
+                eprintln!(
+                    "pg get_lock({ino}, [{s},{e}]): no read connection available, answering 'no conflict'"
+                );
+                None
+            }
+        }
     }
 
     pub fn release_locks_of_owner(&self, owner: u64) {
