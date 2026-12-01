@@ -1,6 +1,7 @@
 //! Unit tests for the POSIX advisory record-lock layer added in L1, plus the
 //! L4 lease-renewal / session-reap additions. Covers the cross-owner conflict
-//! matrix, same-owner conversion, F_GETLK reporting, the lease sweep that reaps
+//! matrix, same-owner conversion, byte-range partial release (both flanks must
+//! survive a middle unlock), F_GETLK reporting, the lease sweep that reaps
 //! locks left behind by a SIGKILL'd client, and the renewal heartbeat that keeps
 //! a *live* holder from expiring.
 
@@ -133,6 +134,100 @@ fn unlock_removes_only_that_owner_in_that_range() {
         .lock_op(ROOT_INO, 4, 250, 500, LockType::Write, 44, S)
         .unwrap()
         .is_some());
+}
+
+/// H2: `F_UNLCK` addresses a BYTE RANGE, not a lock record. Releasing
+/// `[40, 59]` from a write held over `[0, 99]` must leave both flanks locked.
+/// The first `Unlock` was a plain `DELETE ... WHERE l_start<=e AND l_end>=s`,
+/// which matches on *overlap* and therefore deleted the whole row — the caller
+/// lost exclusion on 80 bytes it never unlocked. The two flank assertions are
+/// what this test exists for; the middle one only shows the cut did happen.
+#[test]
+fn unlocking_a_middle_range_keeps_the_flanks_locked() {
+    let m = MetaEngine::open(&tmpdb("partial_unlock")).unwrap();
+    m.lock_op(ROOT_INO, 1, 0, 99, LockType::Write, 51, S)
+        .unwrap();
+    assert!(m
+        .lock_op(ROOT_INO, 1, 40, 59, LockType::Unlock, 0, S)
+        .unwrap()
+        .is_none());
+
+    // The freed middle is available to somebody else.
+    assert!(m
+        .lock_op(ROOT_INO, 2, 40, 59, LockType::Write, 52, S)
+        .unwrap()
+        .is_none());
+    // Both flanks are still owner 1's: a newcomer is denied on each side.
+    let l = m
+        .lock_op(ROOT_INO, 3, 0, 10, LockType::Read, 53, S)
+        .unwrap();
+    assert!(l.is_some(), "[0,39] must still be locked");
+    assert_eq!(l.unwrap().pid, 51, "and still owned by the original holder");
+    let r = m
+        .lock_op(ROOT_INO, 3, 90, 120, LockType::Read, 53, S)
+        .unwrap();
+    assert!(r.is_some(), "[60,99] must still be locked");
+    assert_eq!(r.unwrap().pid, 51);
+}
+
+/// The same byte-range discipline on a same-owner *conversion*: upgrading
+/// `[40, 59]` of a read to a write replaces the type inside that interval only.
+/// The old convert path shared the over-broad `DELETE`, so the flanks silently
+/// stopped being locked while the caller believed it still held `[0, 99]`.
+#[test]
+fn converting_a_middle_range_keeps_the_flanks() {
+    let m = MetaEngine::open(&tmpdb("partial_convert")).unwrap();
+    m.lock_op(ROOT_INO, 9, 0, 99, LockType::Read, 91, S)
+        .unwrap();
+    assert!(m
+        .lock_op(ROOT_INO, 9, 40, 59, LockType::Write, 91, S)
+        .unwrap()
+        .is_none());
+
+    // Middle: now a WRITE, so even a reader is blocked there.
+    assert!(m
+        .lock_op(ROOT_INO, 10, 45, 50, LockType::Read, 92, S)
+        .unwrap()
+        .is_some());
+    // Flanks: still owner 9's READ. A writer over one is denied, a reader is
+    // not — proving the remainder kept its TYPE and not just its bytes.
+    assert!(m
+        .lock_op(ROOT_INO, 10, 0, 20, LockType::Write, 92, S)
+        .unwrap()
+        .is_some());
+    assert!(m
+        .lock_op(ROOT_INO, 10, 0, 20, LockType::Read, 92, S)
+        .unwrap()
+        .is_none());
+    assert!(m
+        .lock_op(ROOT_INO, 10, 80, 99, LockType::Write, 92, S)
+        .unwrap()
+        .is_some());
+}
+
+/// Control for the two tests above, and the guard on the flank arithmetic:
+/// `flock(2)` reaches us as the degenerate interval `[0, u64::MAX)`, clamped to
+/// `[0, i64::MAX]`. Both cuts must then produce NOTHING — a head would need
+/// `l_start < 0` and a tail would compute `e + 1` past `i64::MAX`. Releasing a
+/// whole file has to keep clearing whole files.
+#[test]
+fn whole_file_unlock_leaves_no_phantom_flanks() {
+    let m = MetaEngine::open(&tmpdb("whole_unlock")).unwrap();
+    m.lock_op(ROOT_INO, 4, 10, 90, LockType::Write, 61, S)
+        .unwrap();
+    assert!(m
+        .lock_op(ROOT_INO, 4, 0, WHOLE, LockType::Unlock, 0, S)
+        .unwrap()
+        .is_none());
+    assert!(
+        m.get_lock(ROOT_INO, 5, 10, 90, LockType::Read).is_none(),
+        "a whole-file unlock must leave no row that still blocks [10,90]"
+    );
+    // And the freed range really is grantable again.
+    assert!(m
+        .lock_op(ROOT_INO, 6, 10, 90, LockType::Write, 62, S)
+        .unwrap()
+        .is_none());
 }
 
 #[test]

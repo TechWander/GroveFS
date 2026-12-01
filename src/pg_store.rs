@@ -3629,6 +3629,64 @@ impl PgEngine {
 
     // ---- POSIX advisory locks ---------------------------------------------
 
+    /// Carve `[s, e]` out of `(ino, owner)`'s lock rows, keeping the parts of
+    /// each overlapped row outside the cut.
+    ///
+    /// Same contract as `MetaEngine::cut_owner_range`: a `DELETE` on the overlap
+    /// predicate drops the WHOLE row, so unlocking the middle of a range used to
+    /// give up the owner's locks on both flanks. The two remainders are inserted
+    /// first and provably survive the follow-up `DELETE`: the head ends at `s-1`
+    /// (fails `l_end>=$4`) and the tail starts at `e+1` (fails `l_start<=$3`).
+    ///
+    /// Neither remainder is emitted when it cannot exist — `s == 0` leaves no
+    /// head, `e == i64::MAX` (the clamped "to EOF" form) leaves no tail — and
+    /// that short-circuit is load-bearing beyond saving a round trip: `e + 1`
+    /// must never be computed. PostgreSQL folds an expression built only from
+    /// parameters at executor start, before any row is scanned, so `SELECT $3+1`
+    /// would raise `22003 bigint out of range` even with the `l_end>$3` guard
+    /// filtering every row away.
+    ///
+    /// The remainders are spelled `$4::bigint - 1` instead of `$4 - 1`: inside a
+    /// SELECT list the column type does not constrain the expression, so a bare
+    /// parameter only meets the unknown literal `1` and PostgreSQL settles on
+    /// `integer` — which then rejects the i64 the driver binds. The cast pins the
+    /// parameter itself to the column type.
+    fn cut_owner_range(
+        &self,
+        tx: &mut WriteTx<'_, '_>,
+        ino: i64,
+        owner: i64,
+        s: i64,
+        e: i64,
+    ) -> Result<(), WriteErr> {
+        let locks = self.t("locks");
+        if s > 0 {
+            tx.execute(
+                &format!(
+                    "INSERT INTO {locks} (ino,owner,sid,l_start,l_end,pid,ltype,expires_at)
+                     SELECT ino,owner,sid,l_start,$4::bigint-1,pid,ltype,expires_at FROM {locks}
+                     WHERE ino=$1 AND owner=$2 AND l_start<=$3 AND l_end>=$4 AND l_start<$4"
+                ),
+                &[&ino, &owner, &e, &s],
+            )?;
+        }
+        if e < i64::MAX {
+            tx.execute(
+                &format!(
+                    "INSERT INTO {locks} (ino,owner,sid,l_start,l_end,pid,ltype,expires_at)
+                     SELECT ino,owner,sid,$3::bigint+1,l_end,pid,ltype,expires_at FROM {locks}
+                     WHERE ino=$1 AND owner=$2 AND l_start<=$3 AND l_end>=$4 AND l_end>$3"
+                ),
+                &[&ino, &owner, &e, &s],
+            )?;
+        }
+        tx.execute(
+            &format!("DELETE FROM {locks} WHERE ino=$1 AND owner=$2 AND l_start<=$3 AND l_end>=$4"),
+            &[&ino, &owner, &e, &s],
+        )?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn lock_op(
         &self,
@@ -3658,10 +3716,8 @@ impl PgEngine {
             let owner_i = owner as i64;
             match ty {
                 LockType::Unlock => {
-                    tx.execute(
-                        &format!("DELETE FROM {locks} WHERE ino=$1 AND owner=$2 AND l_start<=$3 AND l_end>=$4"),
-                        &[&ino, &owner_i, &e, &s],
-                    )?;
+                    // Byte-range semantics, not row-level: only `[s, e]` leaves.
+                    self.cut_owner_range(tx, ino, owner_i, s, e)?;
                 }
                 LockType::Read | LockType::Write => {
                     let want_write = ty.to_u8() as i64 == 1;
@@ -3686,10 +3742,9 @@ impl PgEngine {
                             pid: cp as u32,
                         }));
                     }
-                    tx.execute(
-                        &format!("DELETE FROM {locks} WHERE ino=$1 AND owner=$2 AND l_start<=$3 AND l_end>=$4"),
-                        &[&ino, &owner_i, &e, &s],
-                    )?;
+                    // Convert: cut the requested interval out of this owner's
+                    // rows (its flanks stay locked), then insert the new type.
+                    self.cut_owner_range(tx, ino, owner_i, s, e)?;
                     tx.execute(
                         &format!(
                             "INSERT INTO {locks} (ino,owner,sid,l_start,l_end,pid,ltype,expires_at)

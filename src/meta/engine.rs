@@ -2759,6 +2759,67 @@ impl MetaEngine {
     // transaction — this is our safety net for clients SIGKILL'd before their
     // FUSE `release` reached us.
 
+    /// Carve the interval `[s, e]` out of every lock row of `(ino, owner)`,
+    /// re-inserting the parts of each row that fall outside the cut.
+    ///
+    /// POSIX `F_SETLK(F_UNLCK)` and a same-owner conversion both address a BYTE
+    /// RANGE, not a lock record: unlocking `[40, 59]` from a lock held over
+    /// `[0, 99]` must leave `[0, 39]` and `[60, 99]` locked, with the same owner,
+    /// type, pid and lease expiry. The first shape of this did a plain
+    /// `DELETE ... WHERE l_start<=?3 AND l_end>=?4`, which matches on *overlap*
+    /// and therefore dropped both flanks too — an owner releasing one middle
+    /// range silently gave up every lock it held across that range. FUSE forwards
+    /// per-record ranges (`flock` is the degenerate `[0, i64::MAX)`), so this is
+    /// lost exclusion, not a cosmetic bookkeeping miss.
+    fn cut_owner_range(
+        &self,
+        tx: &rusqlite::Transaction,
+        ino: i64,
+        owner: i64,
+        s: i64,
+        e: i64,
+    ) -> Result<(), MetaError> {
+        let mut stmt = tx.prepare(
+            "SELECT id, sid, l_start, l_end, pid, ltype, expires_at FROM locks \
+             WHERE ino=?1 AND owner=?2 AND l_start<=?3 AND l_end>=?4",
+        )?;
+        let rows: Vec<(i64, i64, i64, i64, i64, i64, i64)> = stmt
+            .query_map(params![ino, owner, e, s], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        for (id, sid, rs, re, pid, lty, exp) in rows {
+            tx.execute("DELETE FROM locks WHERE id=?1", params![id])?;
+            // A row reaching below `s` keeps its head; one reaching above `e`
+            // keeps its tail. Both are bounded by the original row, so neither
+            // remainder invents coverage the owner never asked for.
+            if rs < s {
+                tx.execute(
+                    "INSERT INTO locks (ino, owner, sid, l_start, l_end, pid, ltype, expires_at) \
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                    params![ino, owner, sid, rs, (s - 1).min(re), pid, lty, exp],
+                )?;
+            }
+            if e < re {
+                tx.execute(
+                    "INSERT INTO locks (ino, owner, sid, l_start, l_end, pid, ltype, expires_at) \
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                    params![ino, owner, sid, e + 1, re, pid, lty, exp],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Perform a POSIX advisory lock operation. `ty == Unlock` removes the
     /// overlapping interval for `owner`; `Read`/`Write` either grants (returns
     /// `Ok(None)`) or reports the first blocking lock (returns `Ok(Some(..))`).
@@ -2781,10 +2842,9 @@ impl MetaEngine {
         let e = end.min(i64::MAX as u64) as i64;
         match ty {
             LockType::Unlock => {
-                tx.execute(
-                    "DELETE FROM locks WHERE ino=?1 AND owner=?2 AND l_start<=?3 AND l_end>=?4",
-                    params![ino, owner as i64, e, s],
-                )?;
+                // Byte-range semantics: only the unlocked interval leaves the
+                // table. See [`Self::cut_owner_range`].
+                self.cut_owner_range(&tx, ino, owner as i64, s, e)?;
             }
             LockType::Read | LockType::Write => {
                 // Detect cross-owner conflict first; same-owner overlaps convert.
@@ -2806,11 +2866,10 @@ impl MetaEngine {
                         pid: cp as u32,
                     }));
                 }
-                // Convert: drop any same-owner overlapping rows, then insert.
-                tx.execute(
-                    "DELETE FROM locks WHERE ino=?1 AND owner=?2 AND l_start<=?3 AND l_end>=?4",
-                    params![ino, owner as i64, e, s],
-                )?;
+                // Convert: carve the requested interval out of this owner's
+                // existing rows (keeping whatever they hold outside it), then
+                // insert the new range with its new type.
+                self.cut_owner_range(&tx, ino, owner as i64, s, e)?;
                 tx.execute(
                     "INSERT INTO locks (ino, owner, sid, l_start, l_end, pid, ltype, expires_at) \
                      VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
