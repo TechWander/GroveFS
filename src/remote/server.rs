@@ -842,12 +842,26 @@ fn dispatch(backend: &dyn StorageBackend, op: u8, body: &[u8]) -> (i32, u64, Vec
         proto::OP_FSYNC => err_only(backend.fsync(&key)),
         proto::OP_REMOVE => err_only(backend.remove(&key)),
         proto::OP_TRUNC => {
-            let new_len = proto::read_u64(body, &mut i).unwrap_or(0);
+            // A missing length field used to default to `0`, so a frame truncated
+            // anywhere in the last 8 bytes became "truncate the object to zero
+            // bytes" — the request was malformed, the effect was destructive. The
+            // same `OP_WRITE` discipline applies here: a field we cannot read is
+            // an error, never an operation.
+            let new_len = match proto::read_u64(body, &mut i) {
+                Ok(n) => n,
+                Err(_) => return (EIO, 0, Vec::new()),
+            };
             err_only(backend.truncate(&key, new_len))
         }
         proto::OP_READ => {
-            let offset = proto::read_u64(body, &mut i).unwrap_or(0);
-            let len = proto::read_u32(body, &mut i).unwrap_or(0) as usize;
+            let offset = match proto::read_u64(body, &mut i) {
+                Ok(o) => o,
+                Err(_) => return (EIO, 0, Vec::new()),
+            };
+            let len = match proto::read_u32(body, &mut i) {
+                Ok(n) => n as usize,
+                Err(_) => return (EIO, 0, Vec::new()),
+            };
             match backend.read(&key, offset, len) {
                 Ok(data) => {
                     let n = data.len() as u64;
@@ -886,6 +900,10 @@ fn errno(e: &io::Error) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::Fence;
+    // The wire-decoding tests below need the dispatcher and its errno imports;
+    // the pre-existing `Fence` cases only pulled in the one name they used.
+    use super::{dispatch, proto, EIO};
+    use std::path::PathBuf;
 
     /// A fresh claim wins: `prev` (0) < sender, and the token advances.
     #[test]
@@ -1096,5 +1114,88 @@ mod tests {
             "expired lease lets the promote through"
         );
         assert_eq!(f.peek(), 6);
+    }
+
+    /// A scratch data backend, unique per test process so parallel `cargo test`
+    /// threads cannot collide.
+    fn scratch_backend(tag: &str) -> (PathBuf, crate::backend::local::LocalBackend) {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("grovefs_wire_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let be = crate::backend::local::LocalBackend::new(&dir).unwrap();
+        (dir, be)
+    }
+
+    /// H1: `OP_TRUNC` used to read its length with `unwrap_or(0)`, so a frame
+    /// whose last 8 bytes were lost became "truncate the object to zero" — a
+    /// malformed request turned into a destructive one. A field that cannot be
+    /// decoded is now an error, and the object keeps its bytes.
+    #[test]
+    fn a_short_op_trunc_frame_is_refused_not_applied() {
+        use crate::backend::StorageBackend;
+        let (dir, be) = scratch_backend("trunc");
+        let key = "obj1";
+        be.create(key).unwrap();
+        be.write(key, 0, b"hello world").unwrap();
+
+        // The well-formed frame still works, so a red run below cannot be
+        // blamed on the op being dead in general.
+        let mut ok = Vec::new();
+        proto::put_key(&mut ok, key);
+        proto::put_u64(&mut ok, 5);
+        assert_eq!(dispatch(&be, proto::OP_TRUNC, &ok).0, 0);
+        assert_eq!(be.len(key).unwrap(), 5);
+
+        // Key present, length field missing: refuse, and change nothing.
+        let mut broken = Vec::new();
+        proto::put_key(&mut broken, key);
+        let (st, _, _) = dispatch(&be, proto::OP_TRUNC, &broken);
+        assert_eq!(st, EIO, "a frame with no length field must not be accepted");
+        assert_eq!(
+            be.len(key).unwrap(),
+            5,
+            "a refused frame must leave the object alone"
+        );
+
+        // A partially present length field (3 of 8 bytes) is equally refused.
+        let mut torn = broken.clone();
+        torn.extend_from_slice(&[0, 0, 0]);
+        assert_eq!(dispatch(&be, proto::OP_TRUNC, &torn).0, EIO);
+        assert_eq!(be.len(key).unwrap(), 5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same discipline on the read path: a frame missing `offset`/`len`
+    /// answered as offset 0 / len 0, which handed a caller bytes it never asked
+    /// for instead of reporting the framing error.
+    #[test]
+    fn a_short_op_read_frame_is_refused_not_served() {
+        use crate::backend::StorageBackend;
+        let (dir, be) = scratch_backend("read");
+        let key = "obj2";
+        be.create(key).unwrap();
+        be.write(key, 0, b"abcdefgh").unwrap();
+
+        let mut ok = Vec::new();
+        proto::put_key(&mut ok, key);
+        proto::put_u64(&mut ok, 2);
+        proto::put_u32(&mut ok, 4);
+        let (st, n, data) = dispatch(&be, proto::OP_READ, &ok);
+        assert_eq!((st, n, data.as_slice()), (0, 4, &b"cdef"[..]));
+
+        // Drop the length field: no silent `len = 0` empty answer.
+        let mut nolen = Vec::new();
+        proto::put_key(&mut nolen, key);
+        proto::put_u64(&mut nolen, 2);
+        let (st, _, _) = dispatch(&be, proto::OP_READ, &nolen);
+        assert_eq!(st, EIO, "a read with no length field is a framing error");
+
+        // Drop the offset field too: still refused rather than "read from 0".
+        let mut nooff = Vec::new();
+        proto::put_key(&mut nooff, key);
+        assert_eq!(dispatch(&be, proto::OP_READ, &nooff).0, EIO);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
