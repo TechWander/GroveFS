@@ -149,11 +149,14 @@ fn remote_chunked_read_stitches_in_order() {
     assert_eq!(c.read(key, off as u64, len).unwrap(), data[off..off + len]);
 }
 
-/// P3: a chunked read reaching past EOF zero-pads exactly like the single-
-/// request path (each slice documents this contract; a short middle slice
-/// must not shift later slices in the stitched result).
+/// A read that reaches past EOF reports the bytes that EXIST, exactly like the
+/// single-request path: the old chunked path returned the whole requested length
+/// with a zero tail, so `Vec::len()` claimed up to 1 MiB of phantom data per
+/// slice and disagreed with `read` below `CHUNKED_READ_MIN` about what a read
+/// returns. Zeros INSIDE the object (a hole from a positional write past EOF) are
+/// still zeros, and still shift nothing.
 #[test]
-fn remote_chunked_read_past_eof_zero_pads() {
+fn remote_chunked_read_past_eof_reports_the_true_length() {
     let (addr, _dir) = spawn_server();
     let c = make_client(&addr);
 
@@ -161,12 +164,34 @@ fn remote_chunked_read_past_eof_zero_pads() {
     c.create(key).unwrap();
     c.write(key, 0, &[7u8; 3 << 20]).unwrap(); // 3 MiB object
     let back = c.read(key, 0, 4 << 20).unwrap(); // ask 4 MiB
-    assert_eq!(back.len(), 4 << 20, "chunked read must return exactly len");
-    assert!(back[..3 << 20].iter().all(|&b| b == 7));
-    assert!(
-        back[3 << 20..].iter().all(|&b| b == 0),
-        "past-EOF must be zeros"
+    assert_eq!(
+        back.len(),
+        3 << 20,
+        "a read across EOF must stop where the object does"
     );
+    assert!(back.iter().all(|&b| b == 7));
+    // The single-request path (anything under `CHUNKED_READ_MIN`) short-reads at
+    // the same byte: the equivalence the chunked path exists to preserve.
+    let tail = c.read(key, (3 << 20) - 1000, 4096).unwrap();
+    assert_eq!(tail.len(), 1000, "the small path stops at EOF too");
+    assert!(tail.iter().all(|&b| b == 7));
+    // And reading entirely past EOF is empty, not a buffer of zeros.
+    assert_eq!(c.read(key, (3 << 20) + 1, 4 << 20).unwrap().len(), 0);
+
+    // A HOLE is not an EOF: the gap keeps its zeros and the bytes after it stay
+    // at their offsets, so the result is still `size` long.
+    let holey = "big-hole";
+    c.create(holey).unwrap();
+    c.write(holey, 0, &[1u8; 1 << 20]).unwrap();
+    c.write(holey, 2 << 20, &[2u8; 1 << 20]).unwrap();
+    let back = c.read(holey, 0, 4 << 20).unwrap();
+    assert_eq!(back.len(), 3 << 20, "the object ends with its last real byte");
+    assert!(back[..1 << 20].iter().all(|&b| b == 1));
+    assert!(
+        back[1 << 20..2 << 20].iter().all(|&b| b == 0),
+        "the hole reads as zeros"
+    );
+    assert!(back[2 << 20..].iter().all(|&b| b == 2));
 }
 
 /// The chunked read now lands every slice DIRECTLY in its final buffer slot.

@@ -26,7 +26,7 @@ use crate::platform::{EACCES, EIO, ENOENT, EROFS};
 use parking_lot::Mutex;
 use std::io;
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -413,10 +413,11 @@ impl RemoteBackend {
     }
 
     /// One `OP_READ` slice read STRAIGHT into `dest` (its final position in the
-    /// caller's buffer), on its own pooled connection. Short reads (EOF)
-    /// zero-pad `dest[n..]`, preserving the exactly-`len` slice semantics the
-    /// previous Vec-then-resize path had.
-    fn read_into(&self, key: &str, offset: u64, dest: &mut [u8]) -> io::Result<()> {
+    /// caller's buffer), on its own pooled connection. Returns how many bytes the
+    /// server really had for this slice; the remainder of `dest` is zero-filled,
+    /// so a caller that keeps the tail (a hole, or a slice past EOF) still reads
+    /// deterministic bytes instead of connection residue.
+    fn read_into(&self, key: &str, offset: u64, dest: &mut [u8]) -> io::Result<usize> {
         let mut body = Vec::with_capacity(2 + key.len() + 12);
         proto::put_key(&mut body, key);
         proto::put_u64(&mut body, offset);
@@ -428,7 +429,7 @@ impl RemoteBackend {
         // A stale-pool retry may have left bytes from the failed attempt behind
         // `n`; a short tail must read as zeros, not as stale payload.
         dest[n..].fill(0);
-        Ok(())
+        Ok(n)
     }
 
     /// Parallel large read: [offset, offset+len) sliced at READ_CHUNK, each
@@ -438,6 +439,13 @@ impl RemoteBackend {
     /// per-slice `Vec` and no stitching copy exist. Any failed slice fails the
     /// whole read (each slice already enjoyed its own one-shot stale-pool retry
     /// inside [`Self::round_trip_parts_into`]).
+    ///
+    /// The result is trimmed to the last byte any slice actually received, so a
+    /// read crossing EOF answers with the same short length the single-request
+    /// path in [`Self::read`] gives. It used to hand back all `len` bytes,
+    /// zero-padded: the caller's `Vec::len()` then claimed bytes that do not
+    /// exist, and the two paths disagreed about what `read` means depending on
+    /// nothing but the requested size.
     fn read_chunked(&self, key: &str, offset: u64, len: usize) -> io::Result<Vec<u8>> {
         let _t = stats::start(stats::Stage::IoRemoteChunked);
         let mut out = vec![0u8; len];
@@ -450,18 +458,41 @@ impl RemoteBackend {
         for (i, chunk) in out.chunks_mut(READ_CHUNK).enumerate() {
             groups[i % nworkers].push((i, chunk));
         }
+        // High-water mark of real data across ALL slices, in `out` offsets.
+        // Outside the scope so the trim below can read it once the workers join.
+        let reached = AtomicUsize::new(0);
         let first_err = thread::scope(|sc| {
             let mut handles = Vec::with_capacity(nworkers);
+            let reached = &reached;
             for group in groups {
                 handles.push(sc.spawn(move || {
                     let mut first: Option<io::Error> = None;
                     for (i, dest) in group {
                         let soff = offset + (i * READ_CHUNK) as u64;
-                        if let Err(e) = self.read_into(key, soff, dest) {
-                            // One bad slice fails the whole read; stop issuing
-                            // the rest of this worker's slices.
-                            first = Some(e);
-                            break;
+                        match self.read_into(key, soff, dest) {
+                            Ok(n) => {
+                                // `max`, not `sum`: a slice that came back short in
+                                // the MIDDLE (a hole) must not cut off the data a
+                                // later slice holds; only a tail with nothing after
+                                // it shortens the answer.
+                                //
+                                // And an empty slice proves NOTHING: a slice that
+                                // starts at or past EOF legitimately returns zero
+                                // bytes, so its `i * READ_CHUNK` slot marker must not
+                                // be counted as reached. Dropping that `n > 0` test
+                                // makes a read starting fully past EOF come back as
+                                // `nslices * READ_CHUNK` bytes of zeros instead of the
+                                // empty answer the single-request path gives.
+                                if n > 0 {
+                                    reached.fetch_max(i * READ_CHUNK + n, Ordering::Relaxed);
+                                }
+                            }
+                            Err(e) => {
+                                // One bad slice fails the whole read; stop issuing
+                                // the rest of this worker's slices.
+                                first = Some(e);
+                                break;
+                            }
                         }
                     }
                     first
@@ -489,7 +520,10 @@ impl RemoteBackend {
         });
         match first_err {
             Some(e) => Err(e),
-            None => Ok(out),
+            None => {
+                out.truncate(reached.load(Ordering::Relaxed).min(len));
+                Ok(out)
+            }
         }
     }
 
