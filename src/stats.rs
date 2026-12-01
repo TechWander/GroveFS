@@ -208,6 +208,11 @@ pub enum Counter {
     HaSyncPushDegrade,
     HaNameStall,
     HaPeerQuiet,
+    /// Control frames the peer half rejected because their `--ha-peer-key` tag did
+    /// not verify. Distinct from [`Counter::HaPeerQuiet`] (a peer that says nothing)
+    /// and from a demotion: this is a peer that answers and refuses, i.e. a key
+    /// mismatch, and it only ever moves once a key is configured at all.
+    HaPeerReject,
     ShardRedirect,
     ShardRefuse,
     ShardPlacementErr,
@@ -233,6 +238,7 @@ impl Counter {
         Counter::HaSyncPushDegrade,
         Counter::HaNameStall,
         Counter::HaPeerQuiet,
+        Counter::HaPeerReject,
         Counter::ShardRedirect,
         Counter::ShardRefuse,
         Counter::ShardPlacementErr,
@@ -267,6 +273,7 @@ impl Counter {
             // replicator tick, not per event — a standing stall advances it once a
             // second or so, which is the point: the rate IS the outage.
             Counter::HaPeerQuiet => "ha peer heartbeat failures",
+            Counter::HaPeerReject => "ha peer frames refused (bad --ha-peer-key tag)",
             // Sharding (`--shard-ring`): how much of the mount traffic this
             // process did NOT serve, how many management verbs it refused
             // because the tree lives on a peer, and how often the placement

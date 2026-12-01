@@ -638,6 +638,20 @@ enum Cmd {
         /// copy of the view dbs; replication ships whole snapshots between them).
         #[arg(long)]
         peer: Option<String>,
+        /// Pre-shared key (hex, e.g. `openssl rand -hex 32`; falls back to
+        /// `GROVEFS_HA_PEER_KEY`) that authenticates the replication control
+        /// channel. Set the SAME value on both HA halves. With it, every `M_PING`
+        /// / `M_PUSH` / `M_FORWARD` frame carries an HMAC-SHA256 tag over
+        /// `op || body` and a node that cannot produce one is refused with
+        /// `E_AUTH` before its frame touches any state — without it, the first
+        /// frame's op code IS the peer identity, so any host that can reach the
+        /// port can ship a snapshot over this node's view dbs and rewrite its
+        /// fencing epoch. Unset keeps today's behavior byte-for-byte (and prints
+        /// one warning at start). Like the Data-Access Capability this is a
+        /// shared-secret proof of possession, not node identity with forward
+        /// secrecy: anyone holding the key IS the peer until it is rotated.
+        #[arg(long = "ha-peer-key", value_name = "HEX")]
+        ha_peer_key: Option<String>,
         /// Opt-in synchronous replication for mutating meta ops (L2). Only
         /// meaningful with `--role primary` and a `--peer`. When set, every
         /// committed write op blocks until the standby has durably installed
@@ -4630,6 +4644,7 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
             require_api_key,
             role,
             peer,
+            ha_peer_key,
             sync_repl,
             witness,
             store,
@@ -4722,6 +4737,20 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
                         grovefs::remote::dac::decode_key(s)
                             .map_err(|e| format!("meta-server --data-access-key {e}"))?,
                         data_access_ttl,
+                    );
+                }
+            }
+            // HA control-channel authentication: flag > env > off. Enforcing is a
+            // pair-wide switch — the sender only tags when it has a key, so a node
+            // that turns it on alone will have every frame it sends refused (and
+            // says so, `meta HA: peer ... refused our control frame as
+            // unauthenticated`).
+            let peer_key = ha_peer_key.or_else(|| std::env::var("GROVEFS_HA_PEER_KEY").ok());
+            if let Some(s) = peer_key.as_deref().map(str::trim) {
+                if !s.is_empty() {
+                    srv = srv.with_ha_peer_key(
+                        &grovefs::remote::dac::decode_key(s)
+                            .map_err(|e| format!("meta-server --ha-peer-key {e}"))?,
                     );
                 }
             }

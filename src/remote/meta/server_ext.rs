@@ -493,6 +493,18 @@ pub(super) struct MetaRuntime {
     /// arbiter node, not merely bounded (see [`crate::remote::server`]'s data-plane gate
     /// and [`crate::remote::client::RemoteBackend`]).
     witness: Option<String>,
+    /// Pre-shared key that authenticates the HA control channel (`--ha-peer-key`,
+    /// set on BOTH halves). When present, every `M_PING` / `M_PUSH` / `M_FORWARD`
+    /// body carries an HMAC-SHA256 tag over `op || body` as its last 32 bytes and a
+    /// frame that does not verify is refused before one byte of it is interpreted.
+    /// When absent the historical shape stands: the first frame's OP CODE is the
+    /// only thing that granted `Peer` identity, so any host able to reach the port
+    /// could ship an `M_PUSH` snapshot over the standby's view dbs, freeze its
+    /// promotion watchdog and inflate its fencing epoch. `Some` holds an
+    /// already-expanded MAC subkey (see [`HA_PEER_MAC_DOMAIN`]), never the raw flag
+    /// value, so reusing one secret across DAC / join / peer cannot make a tag
+    /// valid in two channels.
+    ha_peer_key: Option<[u8; 32]>,
     /// Which metadata backend `engine_for` should open against (see
     /// [`StoreKind`]). `Pg(_)` disables the GroveFS-native HA paths by
     /// construction: `serve()` rejects the `--role standby`/`--peer`/`--witness`
@@ -886,6 +898,9 @@ pub struct MetaServer {
     peer: Option<String>,
     sync_repl: bool,
     witness: Option<String>,
+    /// Expanded `--ha-peer-key` (see [`MetaRuntime::ha_peer_key`]); carried into
+    /// the runtime by `serve()`.
+    ha_peer_key: Option<[u8; 32]>,
     store: StoreKind,
     /// Set when `--meta-store` named a scheme this binary cannot provide (any
     /// `scheme://` URI other than the PostgreSQL ones). `serve()` refuses on a
@@ -964,6 +979,7 @@ impl MetaServer {
             peer: None,
             sync_repl: false,
             witness: None,
+            ha_peer_key: None,
             store: StoreKind::Sqlite,
             store_unavailable: None,
             engine_idle_ms: DEFAULT_ENGINE_IDLE_MS,
@@ -994,6 +1010,7 @@ impl MetaServer {
             peer: None,
             sync_repl: false,
             witness: None,
+            ha_peer_key: None,
             store: StoreKind::Sqlite,
             store_unavailable: None,
             engine_idle_ms: DEFAULT_ENGINE_IDLE_MS,
@@ -1165,6 +1182,21 @@ impl MetaServer {
     /// default) for safety.
     pub fn with_witness(mut self, addr: Option<String>) -> Self {
         self.witness = addr.filter(|a| !a.is_empty());
+        self
+    }
+
+    /// Require HA control frames to prove knowledge of `raw` (see
+    /// [`MetaRuntime::ha_peer_key`]). Empty means off, which is the historical
+    /// behavior and still what a node without the flag does. The key is expanded
+    /// once here rather than per frame; nothing about a handshake leaks it, since
+    /// the tag is computed over the frame the sender is already putting on the
+    /// wire (no challenge, so there is nothing for an attacker to answer).
+    pub fn with_ha_peer_key(mut self, raw: &[u8]) -> Self {
+        self.ha_peer_key = if raw.is_empty() {
+            None
+        } else {
+            Some(crate::crypto::hmac_sha256(raw, HA_PEER_MAC_DOMAIN))
+        };
         self
     }
 
@@ -1528,6 +1560,20 @@ impl MetaServer {
         } else {
             None
         };
+        // The control port is the one entrance on this server that used to
+        // authenticate nobody — `handle_meta_conn` reads the first op code and
+        // `M_PING`/`M_PUSH` alone were enough to be treated as the peer. With a
+        // key configured `control_step` now refuses an untagged frame; without one
+        // it still accepts it, so say plainly that the deployment is running the
+        // open shape and what an attacker on the network can do with it.
+        if ha.is_some() && self.peer.is_some() && self.ha_peer_key.is_none() {
+            eprintln!(
+                "meta HA: WARNING the replication control channel is UNAUTHENTICATED — whoever \
+                 can reach this port can `M_PUSH` a snapshot over this node's view dbs and \
+                 rewrite its fencing epoch; set --ha-peer-key / GROVEFS_HA_PEER_KEY to the same \
+                 value on both halves to require every control frame to carry an HMAC tag"
+            );
+        }
         // The control plane FOLLOWS the metadata backend: a PG store reads view
         // definitions/aliases/forks from the shared `grovefs_control` schema, a
         // SQLite store from the local `meta/views` dir — one system of record per
@@ -1638,6 +1684,7 @@ impl MetaServer {
             sync_repl: self.sync_repl && self.peer.is_some(),
             standby_push: Mutex::new(()),
             witness: self.witness.clone(),
+            ha_peer_key: self.ha_peer_key,
             store,
             control,
             views: Arc::new(Mutex::new(HashMap::new())),
@@ -1891,6 +1938,7 @@ fn serve_on_meta_full(
         sync_repl: false,
         standby_push: Mutex::new(()),
         witness: None,
+        ha_peer_key: None,
         store: StoreKind::Sqlite,
         control,
         views: Arc::new(Mutex::new(HashMap::new())),
@@ -7924,6 +7972,50 @@ fn handle_meta_conn(stream: TcpStream, rt: Arc<MetaRuntime>) -> io::Result<()> {
     }
 }
 
+/// Domain separator for the HA peer MAC: the raw `--ha-peer-key` value is expanded
+/// through this label before use, so a secret that an operator reuses for the
+/// Data-Access Capability or a manager join key cannot validate a frame in the
+/// other channel (and a future change to this scheme cannot silently be a replay
+/// of the old one).
+const HA_PEER_MAC_DOMAIN: &[u8] = b"grovefs/ha-peer-frame/v1";
+
+/// HMAC-SHA256, the tag length appended to a signed control frame.
+const HA_PEER_MAC_LEN: usize = 32;
+
+/// Put one HA control frame on the wire: the body, plus the peer tag when this
+/// node has a peer key. Tagging `op` as well as the body is what stops a frame
+/// captured for one op from being replayed as another (a `M_PING` re-sent as a
+/// `M_PUSH` would otherwise carry a valid MAC over snapshot bytes).
+fn peer_seal(key: &Option<[u8; 32]>, op: u8, body: &[u8]) -> Vec<u8> {
+    let Some(k) = key else {
+        return body.to_vec();
+    };
+    let mac = crate::crypto::hmac_sha256(k, &[&[op], body].concat());
+    let mut out = Vec::with_capacity(body.len() + HA_PEER_MAC_LEN);
+    out.extend_from_slice(body);
+    out.extend_from_slice(&mac);
+    out
+}
+
+/// The frame's payload, but only if its tag verifies under `key`. `None` means
+/// refuse — there is no path through here that returns a partially checked body,
+/// because every caller's next step is to act on the frame (bump an epoch, rename
+/// a view db), and "the tag was missing but the rest parsed" must not be an
+/// option once a key is configured.
+fn peer_verify<'a>(key: &'a Option<[u8; 32]>, op: u8, body: &'a [u8]) -> Option<&'a [u8]> {
+    let Some(k) = key else {
+        return Some(body);
+    };
+    if body.len() < HA_PEER_MAC_LEN {
+        return None;
+    }
+    let (payload, mac) = body.split_at(body.len() - HA_PEER_MAC_LEN);
+    if !crate::crypto::ct_eq(mac, &crate::crypto::hmac_sha256(k, &[&[op], payload].concat())) {
+        return None;
+    }
+    Some(payload)
+}
+
 /// Answer ONE replication / heartbeat frame on a peer control connection. `Ok(false)`
 /// is the `_ =>` arm's "unknown op": the connection is answered once and finished, as it
 /// has always been. `M_PUSH` installs a snapshot, which BLOCKS on the db rename — under
@@ -7935,6 +8027,20 @@ fn control_step<W: Write>(
     op: u8,
     body: &[u8],
 ) -> io::Result<bool> {
+    // Whoever reaches this port used to BE the peer: the caller picked this
+    // function purely from the first frame's op code, so an unauthenticated host
+    // could overwrite the standby's view dbs through `M_PUSH` or inflate its
+    // fencing epoch through `M_PING` (which then fences the real primary on its
+    // next promotion). With `--ha-peer-key` set the frame must prove it first, and
+    // it must do so BEFORE any field of it is read.
+    let body = match peer_verify(&rt.ha_peer_key, op, body) {
+        Some(b) => b,
+        None => {
+            stats::count(stats::Counter::HaPeerReject, 1);
+            proto::send_response(w, E_AUTH, 0, b"HA peer frame failed authentication")?;
+            return Ok(false);
+        }
+    };
     match op {
         M_PING => {
             let mut i = 0usize;
@@ -8297,7 +8403,7 @@ fn push_snapshot_now(rt: &MetaRuntime, view: &str) {
     proto::put_key(&mut body, &base);
     proto::put_key(&mut body, &rel);
     body.extend_from_slice(&snap);
-    if proto::send_request(&mut conn, M_PUSH, &body).is_err() {
+    if proto::send_request(&mut conn, M_PUSH, &peer_seal(&rt.ha_peer_key, M_PUSH, &body)).is_err() {
         eprintln!("meta sync-repl: M_PUSH send to {peer} failed; degraded to async for this op");
         return;
     }
@@ -8314,6 +8420,16 @@ fn push_snapshot_now(rt: &MetaRuntime, view: &str) {
             rt.evict();
             *ha.last_peer.lock() = Instant::now();
             eprintln!("meta sync-repl: demoted to standby (peer epoch {peer_epoch})");
+        }
+        Ok((E_AUTH, _, _)) => {
+            // A key mismatch on the two halves: the standby is alive and answering,
+            // it just will not accept anything from us. Say so instead of the bare
+            // status number, which reads like a standby problem.
+            eprintln!(
+                "meta sync-repl: standby refused our push as unauthenticated (E_AUTH); \
+                 --ha-peer-key does not match on the two halves; degraded to async for this op"
+            );
+            stats::count(stats::Counter::HaSyncPushDegrade, 1);
         }
         Ok((st, _, _)) => {
             eprintln!("meta sync-repl: standby ACK status={st}; degraded to async for this op");
@@ -8768,6 +8884,10 @@ fn start_replicator(rt: Arc<MetaRuntime>) {
         // to `continue` in silence, which made a partition indistinguishable from
         // an idle-but-healthy standby (see [`QuietPeer`]).
         let mut quiet: Option<QuietPeer> = None;
+        // Last time the peer answered our heartbeat with E_AUTH (a key mismatch).
+        // Rate-limited by [`PEER_QUIET_REPEAT`] for the same reason the quiet-peer
+        // line is: a dead channel is worth saying loudly, not every five seconds.
+        let mut auth_refused: Option<Instant> = None;
         loop {
             thread::sleep(REPL_INTERVAL);
             if ha.role() != Role::Primary {
@@ -8846,7 +8966,7 @@ fn start_replicator(rt: Arc<MetaRuntime>) {
             let _ = conn.set_write_timeout(Some(CONTROL_TIMEOUT));
             let mut hb = Vec::new();
             put_i64(&mut hb, ha.epoch.load(Ordering::SeqCst));
-            if proto::send_request(&mut conn, M_PING, &hb).is_err() {
+            if proto::send_request(&mut conn, M_PING, &peer_seal(&rt.ha_peer_key, M_PING, &hb)).is_err() {
                 quiet = Some(peer_quiet(
                     quiet.take(),
                     &peer,
@@ -8871,6 +8991,23 @@ fn start_replicator(rt: Arc<MetaRuntime>) {
             };
             // Any reply — including `E_EPOCH` — proves the peer is speaking.
             peer_back(quiet.take(), &peer);
+            if st == E_AUTH {
+                // The peer refused our frame as unauthenticated. Every push will be
+                // refused the same way, so this is not a heartbeat: reporting it as
+                // one would let a primary keep accepting writes while its standby
+                // silently rejects all of them. Bounded re-notice, same shape as the
+                // quiet-peer log — an operator must see it without a grep.
+                if !auth_refused.is_some_and(|t| t.elapsed() < PEER_QUIET_REPEAT) {
+                    eprintln!(
+                        "meta HA: peer {peer} refused our control frame as unauthenticated (E_AUTH) \
+                         — the two halves do not agree on --ha-peer-key, and replication is dead \
+                         until they do (re-said every {PEER_QUIET_REPEAT:?})"
+                    );
+                    auth_refused = Some(Instant::now());
+                }
+                continue;
+            }
+            auth_refused = None;
             if st == E_EPOCH {
                 // Peer is authoritative at a higher epoch: stand down to standby.
                 ha.set_role(Role::Standby);
@@ -8902,7 +9039,7 @@ fn start_replicator(rt: Arc<MetaRuntime>) {
                     // v3: same rel-append as the sync path (see push_snapshot_now).
                     proto::put_key(&mut body, &crate::meta::tree_home_rel_dir(&rt.base, &view));
                     body.extend_from_slice(&snap);
-                    if proto::send_request(&mut conn, M_PUSH, &body).is_err() {
+                    if proto::send_request(&mut conn, M_PUSH, &peer_seal(&rt.ha_peer_key, M_PUSH, &body)).is_err() {
                         break;
                     }
                     if proto::recv_response(&mut conn).is_err() {
@@ -8918,7 +9055,7 @@ fn start_replicator(rt: Arc<MetaRuntime>) {
                 let mut body = Vec::new();
                 proto::put_key(&mut body, &view);
                 put_events(&mut body, &events);
-                if proto::send_request(&mut conn, M_FORWARD, &body).is_err() {
+                if proto::send_request(&mut conn, M_FORWARD, &peer_seal(&rt.ha_peer_key, M_FORWARD, &body)).is_err() {
                     break;
                 }
                 if proto::recv_response(&mut conn).is_err() {
@@ -9791,6 +9928,141 @@ mod ha_tests {
         }
     }
 
+    /// The control channel used to take the OP CODE as an identity: whoever could
+    /// dial the port was the peer, and `handle_meta_conn` says so out loud. With
+    /// `--ha-peer-key` set, a frame that cannot prove the key is refused before a
+    /// single field of it is read — the standby's epoch bump is exactly what an
+    /// attacker would use to strand a promotion, and `M_PUSH` renames view dbs.
+    #[test]
+    fn an_unauthenticated_control_frame_moves_no_state() {
+        let dir = tempfile::Builder::new()
+            .prefix("ha_peer_mac_")
+            .tempdir()
+            .unwrap();
+        let ha = HaState::new(Role::Standby);
+        let mut rt = test_rt(
+            dir.path(),
+            Some(ha.clone()),
+            Some("127.0.0.1:1".into()),
+            None,
+            false,
+        );
+        let key = Some(crate::crypto::hmac_sha256(b"key-a", HA_PEER_MAC_DOMAIN));
+        rt.ha_peer_key = key;
+
+        // A forged heartbeat claiming a huge epoch. On the old gate the standby
+        // adopted it as its own floor (`sender_epoch > my_epoch`) and pushed its
+        // promotion candidate above a real primary's.
+        let mut forged = Vec::new();
+        put_i64(&mut forged, 99);
+        let mut sink = Vec::new();
+        let keep = control_step(&mut sink, &rt, &ha, M_PING, &forged).expect("step");
+        assert!(!keep, "a refused frame must end the connection");
+        assert_eq!(
+            ha.epoch.load(Ordering::SeqCst),
+            0,
+            "an unauthenticated heartbeat must not raise the epoch"
+        );
+        let (st, _, data) = proto::recv_response(&mut &sink[..]).expect("reply");
+        assert_eq!(st, E_AUTH, "a refusal must be an auth status, got {st}");
+        assert!(
+            String::from_utf8_lossy(&data).contains("authentication"),
+            "the refusal must say why: {data:?}"
+        );
+
+        // The same bytes, sealed by the real peer: accepted, and the epoch moves.
+        let sealed = peer_seal(&key, M_PING, &forged);
+        let mut sink = Vec::new();
+        assert!(
+            control_step(&mut sink, &rt, &ha, M_PING, &sealed).expect("sealed step"),
+            "a sealed heartbeat keeps the connection"
+        );
+        assert_eq!(
+            ha.epoch.load(Ordering::SeqCst),
+            99,
+            "the peer speaking is still the peer"
+        );
+        let (st, _, _) = proto::recv_response(&mut &sink[..]).expect("reply");
+        assert_eq!(st, 0);
+
+        // Op-bound: a tag taken out of a heartbeat must not authorize a snapshot
+        // install over the same bytes.
+        let mut sink = Vec::new();
+        let keep = control_step(&mut sink, &rt, &ha, M_PUSH, &sealed).expect("step");
+        assert!(
+            !keep,
+            "a M_PING tag must not authorize a M_PUSH of the same body"
+        );
+        assert_eq!(proto::recv_response(&mut &sink[..]).expect("reply").0, E_AUTH);
+    }
+
+    /// `--ha-peer-key` unset keeps the old shape byte-for-byte: an untagged frame
+    /// is still honored. Half of this fix is not breaking a pair that upgrades one
+    /// node at a time — the enforcement is opt-in on BOTH sides, and the start-up
+    /// banner (`serve()`) is what tells the operator the channel is open.
+    #[test]
+    fn an_unconfigured_peer_key_changes_nothing() {
+        let dir = tempfile::Builder::new()
+            .prefix("ha_peer_off_")
+            .tempdir()
+            .unwrap();
+        let ha = HaState::new(Role::Standby);
+        let rt = test_rt(
+            dir.path(),
+            Some(ha.clone()),
+            Some("127.0.0.1:1".into()),
+            None,
+            false,
+        );
+        assert!(rt.ha_peer_key.is_none());
+        let mut hb = Vec::new();
+        put_i64(&mut hb, 7);
+        let mut sink = Vec::new();
+        assert!(control_step(&mut sink, &rt, &ha, M_PING, &hb).expect("step"));
+        assert_eq!(ha.epoch.load(Ordering::SeqCst), 7);
+        assert_eq!(proto::recv_response(&mut &sink[..]).expect("reply").0, 0);
+    }
+
+    /// The tag itself: round-trips, and refuses a wrong key, a flipped body byte,
+    /// a truncated frame and an empty one. `peer_verify` returning `None` is the
+    /// ONLY failure channel — there is no "partially checked" body to act on.
+    #[test]
+    fn peer_tags_seal_verify_and_reject_tampering() {
+        let a = Some(crate::crypto::hmac_sha256(b"key-a", HA_PEER_MAC_DOMAIN));
+        let b = Some(crate::crypto::hmac_sha256(b"key-b", HA_PEER_MAC_DOMAIN));
+        let body: Vec<u8> = vec![1, 2, 3, 4, 5];
+        let sealed = peer_seal(&a, M_FORWARD, &body);
+        assert_eq!(sealed.len(), body.len() + HA_PEER_MAC_LEN);
+        assert_eq!(peer_verify(&a, M_FORWARD, &sealed).expect("valid"), &body[..]);
+        // wrong key
+        assert_eq!(peer_verify(&b, M_FORWARD, &sealed), None);
+        // wrong op (the tag covers `op || body`)
+        assert_eq!(peer_verify(&a, M_PUSH, &sealed), None);
+        // tampered payload
+        let mut cut = sealed.clone();
+        cut[0] ^= 0x80;
+        assert_eq!(peer_verify(&a, M_FORWARD, &cut), None);
+        // tampered tag
+        let mut cut = sealed.clone();
+        let n = cut.len();
+        cut[n - 1] ^= 0x01;
+        assert_eq!(peer_verify(&a, M_FORWARD, &cut), None);
+        // truncated / empty / bare-tag body: refused, never a panic on the subtract
+        assert_eq!(peer_verify(&a, M_FORWARD, &sealed[..body.len()]), None);
+        assert_eq!(peer_verify(&a, M_FORWARD, &[]), None);
+        assert_eq!(peer_verify(&a, M_FORWARD, &[0u8; HA_PEER_MAC_LEN - 1]), None);
+        // a valid tag over an EMPTY payload is still a valid frame (no body to hold)
+        let nothing: [u8; 0] = [];
+        let empty = peer_seal(&a, M_PING, &nothing);
+        assert_eq!(
+            peer_verify(&a, M_PING, &empty).expect("empty payload"),
+            &nothing[..]
+        );
+        // off mode passes anything through, untagged
+        assert_eq!(peer_verify(&None, M_PING, &body).expect("unconfigured"), &body[..]);
+        assert_eq!(peer_seal(&None, M_PING, &body), body);
+    }
+
     /// Layout v3 `M_PUSH`: the rel field rides between the view name and the
     /// image, and a receiver must survive BOTH framings — a v3 peer's rel, and
     /// an old peer whose first snapshot bytes would decode as a nonsense
@@ -10020,6 +10292,7 @@ mod ha_tests {
             sync_repl: false,
             standby_push: Mutex::new(()),
             witness: Some(waddr),
+            ha_peer_key: None,
             store: StoreKind::Sqlite,
             engine_idle_ms: 0,
             audit_retention: Mutex::new(None),
@@ -10105,6 +10378,7 @@ mod ha_tests {
             sync_repl,
             standby_push: Mutex::new(()),
             witness,
+            ha_peer_key: None,
             store: StoreKind::Sqlite,
             engine_idle_ms: 0,
             audit_retention: Mutex::new(None),
@@ -10486,6 +10760,7 @@ mod ha_tests {
             sync_repl: false,
             standby_push: Mutex::new(()),
             witness: None,
+            ha_peer_key: None,
             store: StoreKind::Sqlite,
             engine_idle_ms: 60_000,
             audit_retention: Mutex::new(None),
