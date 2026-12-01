@@ -870,7 +870,7 @@ mod tests {
 
         // Before the fix this returned Ok: the ledger read as empty and the scan
         // went on to hand out verdicts built on it.
-        let err = scan(&base, &[base.clone()], Duration::ZERO).unwrap_err();
+        let err = scan(&base, std::slice::from_ref(&base), Duration::ZERO).unwrap_err();
         assert!(err.contains("refs.db"), "{err}");
     }
 
@@ -902,7 +902,7 @@ mod tests {
             fs::File::create(blocks.join(k)).unwrap();
         }
 
-        let err = scan(&base, &[base.clone()], Duration::ZERO).unwrap_err();
+        let err = scan(&base, std::slice::from_ref(&base), Duration::ZERO).unwrap_err();
         assert!(err.contains("cannot read every reference"), "{err}");
     }
 
@@ -934,7 +934,7 @@ mod tests {
         fs::File::create(blocks.join("k-live")).unwrap();
         fs::File::create(blocks.join("k-orphan")).unwrap();
 
-        let rep = scan(&base, &[base.clone()], Duration::ZERO).unwrap();
+        let rep = scan(&base, std::slice::from_ref(&base), Duration::ZERO).unwrap();
         assert_eq!(rep.matched, 1, "k-live is referenced");
         assert_eq!(rep.held.len(), 0, "an unbooked ledger holds nothing");
         assert_eq!(rep.orphans.len(), 1);

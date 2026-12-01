@@ -1711,7 +1711,7 @@ mod tests {
         // A multi-byte unit used to be sliced at `len - 1`, i.e. inside a code
         // point: that panicked instead of refusing.
         for odd in ["30\u{79d2}", "\u{65e5}", "7\u{ff24}", "\u{1f600}"] {
-            let e = duration_secs(odd).err().expect("must refuse, not panic");
+            let e = duration_secs(odd).expect_err("must refuse, not panic");
             assert!(e.starts_with("bad ttl '"), "{e}");
         }
         // Overflow: i64 seconds, not a wrapped value.

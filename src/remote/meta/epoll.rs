@@ -775,7 +775,8 @@ pub fn spawn(
                 // 的连接再没人应答，而 dup 出来的 listener 仍占着端口（shutdown 只在 stop
                 // 路径上跑）——客户端拿到的是「连上了但永远静默」，正是 `ADR-0010` 花一份
                 // 决策消掉的那个形状。`run` 里的三层闸挡住了可预见的炸点，这里挡的是启动
-                // 本身（`EventLoop::new` 的三个 `?` 之外若真抛了 panic）与没预料到的形状。
+                // 本身（`EventLoop::new` 已经把可预期的失败走 `Err` 返回了，括号里说的
+                // 是漏到它之外的 panic）与没预料到的形状。
                 let body = panic::catch_unwind(panic::AssertUnwindSafe(|| {
                     let mut lp = match EventLoop::new(l, from_gov, id, wake_fd, shared, rt) {
                         Ok(v) => v,
@@ -878,11 +879,8 @@ impl EventLoop {
             listen: listener.into_raw_fd(),
         };
         // 两只 fd 从这里开始归 `fds` 管：注册失败就整批收回，成功才 `disarm` 交出去。
-        if let Err(e) = epoll_set(fds.ep, fds.listen, false)
-            .and_then(|_| epoll_set(fds.ep, wake_fd, false))
-        {
-            return Err(e); // `fds` 在此 drop：两只一起关
-        }
+        // `?` 的早返回与原写法 drop 点相同——`fds` 在这里析构，两只一起关。
+        epoll_set(fds.ep, fds.listen, false).and_then(|_| epoll_set(fds.ep, wake_fd, false))?;
         let (ep, listen_fd) = fds.disarm();
         Ok(Self {
             ep,
