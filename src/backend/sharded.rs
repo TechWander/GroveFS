@@ -264,6 +264,54 @@ impl ShardedBackend {
         Ok(())
     }
 
+    /// Drop logical chunks `from..` (the tail that no longer belongs to the
+    /// object), stopping at the first chunk that is definitively absent — the
+    /// contiguity invariant says nothing lives past it.
+    ///
+    /// Every failure here is FATAL to the caller's operation, not noise to be
+    /// ignored: a chunk that survives this walk still holds old bytes, so the
+    /// truncate "succeeds" while the object keeps a live tail. Grow chunk 0 back
+    /// past it (a plain append) and the stale data reappears in the file. A
+    /// `Probe::Unknown` is equally unreportable-as-success — the probe already
+    /// retried and still could not tell, so whether the tail exists is unknown,
+    /// and claiming the truncate completed is exactly the guess [`Probe`] exists
+    /// to forbid.
+    fn drop_tail_chunks(&self, l: &Layout, from: u64) -> io::Result<()> {
+        let mut i = from;
+        loop {
+            let (s, ck) = self.chunk(l, i);
+            match self.probe(s, &ck) {
+                Probe::Present(_) => {
+                    if let Err(e) = self.servers[s].remove(&ck) {
+                        return Err(stripe_error(
+                            &format!(
+                                "striped truncate: chunk #{i} of {} could not be removed",
+                                l.base
+                            ),
+                            e,
+                        ));
+                    }
+                }
+                Probe::Absent => break,
+                Probe::Unknown => {
+                    // Best-effort delete anyway (it is idempotent), then say the
+                    // tail is unconfirmed rather than pretending it is gone.
+                    let _ = self.servers[s].remove(&ck);
+                    return Err(io::Error::other(format!(
+                        "striped truncate: chunk #{i} of {} cannot be probed (transient errors); \
+                         refusing to report the tail as truncated",
+                        l.base
+                    )));
+                }
+            }
+            i += 1;
+            if i > u32::MAX as u64 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Outcome of asking a member whether a chunk exists: `Absent` is a
     /// *definitive* ENOENT, while `Unknown` means the probe kept failing with
     /// transient errors (already retried). Conflating `Unknown` with `Absent`
@@ -520,6 +568,26 @@ impl ShardedBackend {
     }
 }
 
+/// Attach the chunk identity a striped op failed on to a member error, without
+/// inventing an errno.
+///
+/// The caller answers FUSE with `raw_os_error()` (`remote::server::errno` falls
+/// back to `EIO` when there is none), so swallowing the code behind an
+/// `io::Error::new(kind, msg)` would turn a member's `ENOSPC` or `EROFS` into a
+/// generic I/O error on the mount. When the member did report a code it is
+/// returned verbatim and the context goes to stderr — the same shape as the
+/// existing "striped GC: remove chunk ..." diagnostic. Only a codeless error
+/// gets rebuilt, where the message is the whole story anyway.
+fn stripe_error(context: &str, e: io::Error) -> io::Error {
+    match e.raw_os_error() {
+        Some(_) => {
+            eprintln!("{context}: {e}");
+            e
+        }
+        None => io::Error::new(e.kind(), format!("{context}: {e}")),
+    }
+}
+
 /// See [`ShardedBackend::probe`].
 enum Probe {
     Present(u64),
@@ -756,30 +824,52 @@ impl StorageBackend for ShardedBackend {
         };
         let size = self.len(key)?;
         let chunks = (size.div_ceil(l.stripe).max(1)) as usize;
-        // Each chunk flushes independently and errors are deliberately ignored
-        // (a missing chunk has nothing to flush), so fan the remote flushes out
-        // over the same bounded pool `read`/`write` use instead of issuing
-        // `chunks` serial round-trips. A FUSE flush/close of a large or small-
-        // stripe file previously paid one blocking RTT per chunk back-to-back.
+        // Each chunk flushes independently, so fan the remote flushes out over
+        // the same bounded pool `read`/`write` use instead of issuing `chunks`
+        // serial round-trips. A FUSE flush/close of a large or small-stripe file
+        // previously paid one blocking RTT per chunk back-to-back.
+        //
+        // Only `ENOENT` is dropped: a chunk the object never reached genuinely
+        // has nothing to flush. Anything else (EIO, a dropped connection, an
+        // auth rejection) means bytes the caller believes are on durable media
+        // are not, so the first one is returned — a FUSE `fsync(2)` that answers
+        // 0 here would be a false durability ack, the same class of lie as
+        // ignoring a failed write.
         let servers = &self.servers;
         let n = l.n.min(servers.len());
         let base = l.base.as_str();
         let cursor = std::sync::atomic::AtomicUsize::new(0);
+        let errs = std::sync::Mutex::new(None::<io::Error>);
         let workers = self.fanout(n, chunks);
         thread::scope(|scope| {
             for _ in 0..workers {
-                let (cursor, servers, base) = (&cursor, servers, base);
+                let (cursor, errs, servers, base) = (&cursor, &errs, servers, base);
                 scope.spawn(move || loop {
                     let k = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if k >= chunks {
                         break;
                     }
                     let ck = format!("{}#{}", base, k as u64);
-                    let _ = servers[k % n].fsync(&ck); // best-effort
+                    if let Err(e) = servers[k % n].fsync(&ck) {
+                        if e.kind() == io::ErrorKind::NotFound {
+                            continue; // chunk never written: nothing to flush
+                        }
+                        let mut g = errs.lock().unwrap();
+                        if g.is_none() {
+                            *g = Some(stripe_error(
+                                &format!("striped fsync: chunk #{k} of {base} failed"),
+                                e,
+                            ));
+                        }
+                    }
                 });
             }
         });
-        Ok(())
+        let first_err = errs.lock().unwrap().take();
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     fn truncate(&self, key: &str, new_len: u64) -> io::Result<()> {
@@ -789,26 +879,10 @@ impl StorageBackend for ShardedBackend {
         };
         self.check_layout(&l)?;
         if new_len == 0 {
-            // Drop every chunk (GC is idempotent; ignore absent ones).
-            let mut i = 0u64;
-            loop {
-                let (s, ck) = self.chunk(&l, i);
-                match self.probe(s, &ck) {
-                    Probe::Present(_) => {
-                        let _ = self.servers[s].remove(&ck);
-                    }
-                    Probe::Absent => break,
-                    Probe::Unknown => {
-                        let _ = self.servers[s].remove(&ck);
-                        break; // can't tell more; don't scan blindly
-                    }
-                }
-                i += 1;
-                if i > u32::MAX as u64 {
-                    break;
-                }
-            }
-            // Keep a single empty chunk 0 so the object still "exists".
+            // Drop every chunk, then keep a single empty chunk 0 so the object
+            // still "exists". The walk itself now reports failures: a chunk that
+            // survives is old data still owned by this object.
+            self.drop_tail_chunks(&l, 0)?;
             let (s, ck) = self.chunk(&l, 0);
             self.servers[s].truncate(&ck, 0)?;
             return Ok(());
@@ -868,24 +942,7 @@ impl StorageBackend for ShardedBackend {
             }
         }
         // Remove any chunk beyond the new end (old file was longer).
-        let mut i = last_chunk + 1;
-        loop {
-            let (s, ck) = self.chunk(&l, i);
-            match self.probe(s, &ck) {
-                Probe::Present(_) => {
-                    let _ = self.servers[s].remove(&ck);
-                }
-                Probe::Absent => break,
-                Probe::Unknown => {
-                    let _ = self.servers[s].remove(&ck);
-                    break; // can't tell more; don't scan blindly
-                }
-            }
-            i += 1;
-            if i > u32::MAX as u64 {
-                break;
-            }
-        }
+        self.drop_tail_chunks(&l, last_chunk + 1)?;
         Ok(())
     }
 
@@ -1517,6 +1574,209 @@ mod tests {
         sb.truncate(&key, 100).unwrap();
         assert_eq!(sb.read(&key, 100, 4096).unwrap().len(), 0);
         assert_eq!(sb.read(&key, 0, 4096).unwrap(), &data[..100]);
+        for r in roots {
+            let _ = std::fs::remove_dir_all(r);
+        }
+    }
+
+    /// A real member with one switchable fault: every verb that the stripe
+    /// fan-out can fail on consults it, and the fault is returned verbatim so a
+    /// test can tell `ENOENT` from `EIO`. An errno in an `AtomicI32` (`0` = no
+    /// fault) because the fan-out runs the calls on several threads and
+    /// `io::Error` is neither `Sync` nor `Clone`.
+    struct Failing {
+        inner: Arc<dyn StorageBackend>,
+        fsync_fault: std::sync::atomic::AtomicI32,
+        remove_fault: std::sync::atomic::AtomicI32,
+        len_fault: std::sync::atomic::AtomicI32,
+    }
+    impl Failing {
+        fn new(inner: Arc<dyn StorageBackend>) -> Self {
+            use std::sync::atomic::AtomicI32 as A;
+            Self {
+                inner,
+                fsync_fault: A::new(0),
+                remove_fault: A::new(0),
+                len_fault: A::new(0),
+            }
+        }
+        fn fault(slot: &std::sync::atomic::AtomicI32) -> io::Result<()> {
+            match slot.load(std::sync::atomic::Ordering::SeqCst) {
+                0 => Ok(()),
+                e => Err(io::Error::from_raw_os_error(e)),
+            }
+        }
+    }
+    impl StorageBackend for Failing {
+        fn placement_key(&self) -> Option<u64> {
+            self.inner.placement_key()
+        }
+        fn create(&self, k: &str) -> io::Result<()> {
+            self.inner.create(k)
+        }
+        fn read(&self, k: &str, o: u64, l: usize) -> io::Result<Vec<u8>> {
+            self.inner.read(k, o, l)
+        }
+        fn write(&self, k: &str, o: u64, d: &[u8]) -> io::Result<usize> {
+            self.inner.write(k, o, d)
+        }
+        fn len(&self, k: &str) -> io::Result<u64> {
+            Self::fault(&self.len_fault)?;
+            self.inner.len(k)
+        }
+        fn fsync(&self, k: &str) -> io::Result<()> {
+            Self::fault(&self.fsync_fault)?;
+            self.inner.fsync(k)
+        }
+        fn truncate(&self, k: &str, n: u64) -> io::Result<()> {
+            self.inner.truncate(k, n)
+        }
+        fn remove(&self, k: &str) -> io::Result<()> {
+            Self::fault(&self.remove_fault)?;
+            self.inner.remove(k)
+        }
+        fn statvfs(&self) -> io::Result<FsStat> {
+            self.inner.statvfs()
+        }
+    }
+
+    /// `roots.len()` members with the given per-member fault switches installed
+    /// (index into the returned vec == position in `--data-servers`).
+    fn failing_members(roots: &[std::path::PathBuf]) -> Vec<Arc<Failing>> {
+        roots
+            .iter()
+            .map(|r| {
+                Arc::new(Failing::new(
+                    Arc::new(LocalBackend::new(r).unwrap()) as Arc<dyn StorageBackend>
+                ))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_failing_chunk_fsync_is_reported_not_swallowed() {
+        // C4: `fsync` used to `let _ =` every chunk flush and answer `Ok(())`.
+        // A FUSE flush/close over an EIO'ing member therefore reported durable
+        // bytes that were never durable — the same false durability ack C1/C2 are
+        // about, just on the data plane. `ENOENT` alone stays tolerated, because
+        // a chunk the object never reached genuinely has nothing to flush.
+        let roots = tmp_root("fsynceio", 2);
+        let stripe = 2048u64;
+        let ms = failing_members(&roots);
+        let dynms: Vec<Arc<dyn StorageBackend>> =
+            ms.iter().map(|m| m.clone() as Arc<dyn StorageBackend>).collect();
+        let sb = ShardedBackend::new(dynms, stripe);
+        let key = sb.new_key("fe");
+        sb.create(&key).unwrap();
+        let data: Vec<u8> = (0..6000u32).map(|i| i as u8).collect();
+        sb.write(&key, 0, &data).unwrap();
+        // 6000 B over a 2048 B stripe = chunks 0,1,2; chunk 1 lives on member 1.
+        sb.fsync(&key).unwrap();
+
+        use std::sync::atomic::Ordering::SeqCst;
+        ms[1].fsync_fault.store(libc::EIO, SeqCst);
+        let e = sb
+            .fsync(&key)
+            .expect_err("a member that cannot flush must not report success");
+        assert_eq!(
+            e.raw_os_error(),
+            Some(libc::EIO),
+            "the member's own errno must survive, got {e}"
+        );
+
+        // `ENOENT` is NOT an error here: it is the missing-chunk case the old
+        // comment was describing, and refusing it would break flushing an object
+        // whose tail was reclaimed under us.
+        ms[1].fsync_fault.store(libc::ENOENT, SeqCst);
+        sb.fsync(&key).expect("ENOENT means nothing to flush, not a failure");
+
+        ms[1].fsync_fault.store(0, SeqCst);
+        sb.fsync(&key).unwrap();
+        for r in roots {
+            let _ = std::fs::remove_dir_all(r);
+        }
+    }
+
+    #[test]
+    fn a_tail_chunk_that_refuses_to_go_fails_the_truncate() {
+        // C4, second half: a chunk the tail walk could not remove still holds
+        // OLD BYTES owned by this object. Truncate reported success, the
+        // metadata said `new_len`, and the next append past the short tail
+        // re-exposed the stale data. Same for `truncate(0)`.
+        let roots = tmp_root("trremove", 2);
+        let stripe = 2048u64;
+        let ms = failing_members(&roots);
+        let dynms: Vec<Arc<dyn StorageBackend>> =
+            ms.iter().map(|m| m.clone() as Arc<dyn StorageBackend>).collect();
+        let sb = ShardedBackend::new(dynms, stripe);
+        let key = sb.new_key("tr");
+        sb.create(&key).unwrap();
+        let data: Vec<u8> = (0..6000u32).map(|i| i as u8).collect();
+        sb.write(&key, 0, &data).unwrap();
+
+        use std::sync::atomic::Ordering::SeqCst;
+        // Shrink into chunk 1: chunk 2 (member 0, 2 % 2) must go away.
+        ms[0].remove_fault.store(libc::EIO, SeqCst);
+        let e = sb
+            .truncate(&key, 3000)
+            .expect_err("an unremoved tail chunk is not a completed truncate");
+        assert_eq!(
+            e.raw_os_error(),
+            Some(libc::EIO),
+            "the remove failure must reach the caller with its own errno: {e}"
+        );
+        ms[0].remove_fault.store(0, SeqCst);
+        sb.truncate(&key, 3000).unwrap();
+        assert_eq!(sb.len(&key).unwrap(), 3000);
+        assert_eq!(sb.read(&key, 0, 3000).unwrap(), &data[..3000]);
+
+        // truncate(0) drops every chunk; chunk 0 is on member 0 too.
+        ms[0].remove_fault.store(libc::EIO, SeqCst);
+        assert!(
+            sb.truncate(&key, 0)
+                .err()
+                .is_some_and(|e| e.raw_os_error() == Some(libc::EIO)),
+            "a chunk 0 that survives a truncate(0) is stale data the object still owns"
+        );
+        ms[0].remove_fault.store(0, SeqCst);
+        sb.truncate(&key, 0).unwrap();
+        assert_eq!(sb.len(&key).unwrap(), 0);
+        for r in roots {
+            let _ = std::fs::remove_dir_all(r);
+        }
+    }
+
+    #[test]
+    fn an_unprobeable_tail_is_not_reported_as_truncated() {
+        // C4, third half: `Probe::Unknown` used to break the walk and fall
+        // through to `Ok(())` — "can't tell more" became "truncation done". The
+        // tri-state exists precisely so that a transient member outage is never
+        // folded into a definitive answer (§ `probe`'s own doc).
+        let roots = tmp_root("trunknown", 2);
+        let stripe = 2048u64;
+        let ms = failing_members(&roots);
+        let dynms: Vec<Arc<dyn StorageBackend>> =
+            ms.iter().map(|m| m.clone() as Arc<dyn StorageBackend>).collect();
+        let sb = ShardedBackend::new(dynms, stripe);
+        let key = sb.new_key("tu");
+        sb.create(&key).unwrap();
+        sb.write(&key, 0, &vec![7u8; 6000]).unwrap();
+
+        use std::sync::atomic::Ordering::SeqCst;
+        // Chunk 2 sits on member 0: blind its `len` so the probe exhausts its
+        // retries and answers Unknown (it must not be read as Absent).
+        ms[0].len_fault.store(libc::EIO, SeqCst);
+        let e = sb
+            .truncate(&key, 3000)
+            .expect_err("an unknown tail must not be reported as truncated");
+        assert!(
+            e.to_string().contains("cannot be probed"),
+            "the error must say the tail is UNCONFIRMED, not merely failed: {e}"
+        );
+        // Once the member answers again the same truncate completes normally.
+        ms[0].len_fault.store(0, SeqCst);
+        sb.truncate(&key, 3000).unwrap();
+        assert_eq!(sb.len(&key).unwrap(), 3000);
         for r in roots {
             let _ = std::fs::remove_dir_all(r);
         }
