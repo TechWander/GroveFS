@@ -2040,18 +2040,19 @@ fn entry_line(e: &ViewEntry) -> String {
 /// malformed definition is an error, exactly as on the CLI (never silently
 /// hidden from the agent).
 pub fn list_views(store: &dyn ControlStore) -> Result<StoreViews, String> {
-    let mut names: Vec<String> = Vec::new();
-    for (stem, _) in store.list_defs()? {
-        names.push(stem);
+    // `list_defs` already returns every definition's verbatim text, so parse the
+    // pairs it hands back instead of re-reading each name through `get_def`: the
+    // SAME `LayoutRules::parse_def` with the SAME per-name refusal text, but ONE
+    // store round-trip rather than one-per-definition. That N+1 was felt most
+    // over `--control-server`, where it fired a `def.get` op for every lens.
+    let mut defs: Vec<(String, ViewDef)> = Vec::new();
+    for (name, text) in store.list_defs()? {
+        let d = LayoutRules::parse_def(&text)
+            .map_err(|e| format!("bad view definition for '{name}': {e}"))?;
+        defs.push((name, d));
     }
-    names.sort();
-    let mut defined: Vec<ViewEntry> = Vec::new();
-    for n in names {
-        let d = store.get_def(&n)?.ok_or_else(|| {
-            format!("bad view definition for '{n}': definition vanished mid-list")
-        })?;
-        defined.push(entry_from_def(&n, &d));
-    }
+    defs.sort_by(|a, b| a.0.cmp(&b.0));
+    let defined: Vec<ViewEntry> = defs.iter().map(|(name, d)| entry_from_def(name, d)).collect();
     let physical = store.list_physical()?;
     Ok(StoreViews { physical, defined })
 }
@@ -3645,11 +3646,10 @@ impl Session {
                 // A connect-time probe fails loudly (unreachable address, a key
                 // that is not an admin credential) rather than letting every
                 // later tool call error one by one. The MCP process is
-                // long-lived, so its control connection is POOLED: a single
-                // `list_views` is already an N+1 over the wire, and reconnecting
-                // and re-authenticating for each op would turn one command into
-                // dozens of handshakes. The stdio loop is sequential, so a small
-                // ceiling is plenty.
+                // long-lived, so its control connection is POOLED: an unpooled
+                // client would reconnect and re-present the admin key on every
+                // governance call across the session. The stdio loop is
+                // sequential, so a small ceiling is plenty.
                 const MCP_GOV_POOL: usize = 4;
                 let store =
                     crate::control_remote::RemoteControlStore::connect_pooled(addr, key, MCP_GOV_POOL)?;
@@ -5000,6 +5000,30 @@ mod tests {
         assert!(calls
             .iter()
             .any(|c| !c.ok && c.detail.contains("revoked or expired since initialize")));
+    }
+
+    /// `list_views` parses each definition from the text `list_defs` returns (one
+    /// round-trip, not one-per-name), and a malformed slot must still be an
+    /// ERROR rather than a silently dropped name — the trait contract `get_def`
+    /// enforced and the single-pass read must not regress.
+    #[test]
+    fn list_views_surfaces_a_malformed_definition() {
+        let home = db();
+        std::fs::create_dir_all(home.join("meta/views")).unwrap();
+        let store = fstore(&home);
+        // A rule-bearing definition with no `base`/`alias`/`fork` line is
+        // malformed: it must fail loudly, not vanish from the listing.
+        std::fs::write(home.join("meta/views/lens_bad.layout"), "only /docs\n").unwrap();
+        let e = list_views(&*store).unwrap_err();
+        assert!(e.contains("bad view definition for 'lens_bad'"), "{e}");
+        // Repaired, the same store lists it cleanly.
+        std::fs::write(
+            home.join("meta/views/lens_bad.layout"),
+            "base team\nonly /docs\n",
+        )
+        .unwrap();
+        let s = list_views(&*store).unwrap();
+        assert!(s.defined.iter().any(|d| d.name == "lens_bad"));
     }
 
     #[test]

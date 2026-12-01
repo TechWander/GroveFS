@@ -592,10 +592,11 @@ impl RemoteControlStore {
     /// The pooled connect for a LONG-LIVED caller — the `grovefs mcp` process, the
     /// web gateway. Successive governance calls reuse up to `max` control
     /// connections instead of paying a TCP connect and an authentication per
-    /// call. This matters because a single `list_views` is already an N+1 over
-    /// the wire (one `def.list`, one `def.get` per definition, one
-    /// `physical.list`); unpooled, a store with many definitions would open that
-    /// many connections for one command. A one-shot CLI must keep using
+    /// call. That is the difference an interactive session feels: unpooled, every
+    /// tool call reopens a socket and re-presents the admin key, and even a
+    /// governance read that fans out into several ops (a `def.list` plus a
+    /// `physical.list`, a fork's create-then-graft) pays each handshake.
+    /// A one-shot CLI must keep using
     /// [`Self::connect`] — it would name a socket once and exit with it.
     pub fn connect_pooled(addr: &str, key: &str, max: usize) -> Result<Self, String> {
         Self::with_client(ControlClient::pooled(addr, key, max))
