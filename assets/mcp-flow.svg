@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 900" role="img" aria-labelledby="title desc">
   <title id="title">GroveFS MCP 智能体接口调用链路</title>
-  <desc id="desc">AI 客户端按需启动 grovefs mcp 子进程，通过 stdin 和 stdout 交换换行分隔的 JSON-RPC 2.0 消息；MCP 进程调用与 CLI 共用的库函数，最终读写 SQLite、PostgreSQL 或 treedb 元数据后端，不挂载文件系统。</desc>
+  <desc id="desc">AI 客户端按需启动 grovefs mcp 子进程，通过 stdin 和 stdout 交换换行分隔的 JSON-RPC 2.0 消息；MCP 进程可本地打开 SQLite、PostgreSQL 或 treedb 控制面，也可经 --control-server 把治理请求发到远端 meta-server 控制口，不挂载文件系统。</desc>
   <defs>
     <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse">
       <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
@@ -35,8 +35,8 @@
     </style>
   </defs>
 
-  <rect class="bg" x="8" y="8" width="1264" height="704" rx="20"/>
-  <text class="title" x="640" y="42">MCP 智能体接口：AI 客户端 → stdio JSON-RPC → 共用库函数 → 元数据后端</text>
+  <rect class="bg" x="8" y="8" width="1264" height="884" rx="20"/>
+  <text class="title" x="640" y="42">MCP 智能体接口：AI 客户端 → stdio JSON-RPC → 本地控制面 / 远端治理</text>
 
   <rect class="box-blue" x="50" y="225" width="220" height="185" rx="14"/>
   <text class="node" x="160" y="260">AI 客户端</text>
@@ -79,7 +79,14 @@
   <path class="flow-green" d="M960 315 H1050"/>
   <text class="step" x="1005" y="295">读写元数据</text>
 
-  <text class="note" x="640" y="500">MCP 不是常驻网络服务：客户端拥有子进程，JSON-RPC 消息只经 stdin/stdout 传输。</text>
-  <text class="note" x="640" y="532">“一个契约、两个入口”：MCP 与 CLI 子命令复用同一套实现，避免工具面与校验语义漂移。</text>
-  <text class="note" x="640" y="580">边界：不挂载 FUSE，不读取对象字节；可选 --require-api-key 在 initialize 阶段建立鉴权门。</text>
+  <path class="flow-blue" d="M485 430 V550 H710"/>
+  <text class="step" x="597" y="532">--control-server</text>
+  <rect class="box-blue" x="710" y="500" width="250" height="100" rx="14"/>
+  <text class="node" x="835" y="532">远端 meta-server</text>
+  <text class="label" x="835" y="562">--control-listen + admin key</text>
+  <path class="flow-amber" d="M960 550 H1145 V430"/>
+
+  <text class="note" x="640" y="780">MCP 不是常驻网络服务：客户端拥有子进程，JSON-RPC 消息只经 stdin/stdout 传输。</text>
+  <text class="note" x="640" y="812">“一个契约、两个入口”：MCP 与 CLI 子命令复用同一套实现，避免工具面与校验语义漂移。</text>
+  <text class="note" x="640" y="860">边界：不挂载 FUSE，不读取对象字节；本地模式可用 --require-api-key，远程模式由服务端 admin key 鉴权并写审计。</text>
 </svg>

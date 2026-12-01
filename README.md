@@ -338,15 +338,32 @@ grovefs web: management console on http://127.0.0.1:8787/
 - **查看审计日志**：按账号、key、操作、视图和结果筛选控制面调用，设置保留窗口。
 - **观察存储状态**：在存储页查看树引擎、容量和部署后端信息。
 
+### 与六形态的关系
+
+Web 管理台不按元数据形态分支。它只连接一台已启用 `--control-listen` 的 meta-server；SQLite 单机、PG 单实例、treedb 单实例、多 meta-server 分片和共享 PG 控制面都经同一控制面协议读取状态。形态 4 下，把 web 的 `--control-server` 指向 ring 中任一成员的控制口，整环状态由该 meta-server 路由给出。
+
 ## MCP 智能体接口
 
 `grovefs mcp` 是 MCP 客户端按需启动的 stdio 子进程，不是常驻服务，也不监听端口。它使用换行分隔的 JSON-RPC 2.0，默认协商 MCP `2025-06-18`，并兼容 `2025-03-26` 与 `2024-11-05`；常用方法面包括 `initialize`、`ping`、`tools/list`、`tools/call`，以及 resources、prompts、completion、logging 和通知。
 
-MCP 固定暴露 10 个控制面工具，只操作视图定义与元数据，不挂载文件系统，也不读写对象字节。元数据后端可以是本地 SQLite、PostgreSQL；在 `--features treedb` 构建下也可以直接使用 treedb URI。
+MCP 固定暴露 10 个控制面工具，只操作视图定义与元数据，不挂载文件系统，也不读写对象字节。入口分两类：本地绑定用 `--meta-dir`、`--meta-store` 或 `--control-plane` 直接打开 SQLite、PostgreSQL 或 treedb 控制面；远程绑定用 `--control-server` 加 `--api-key` 把每个工具调用发到远端 meta-server 控制口，用于治理单进程无法直接看全的分片环。
+
+### 六形态接入方式
+
+| # | 形态 | MCP 启动式 | 绑定 store | 工具覆盖 |
+| --- | --- | --- | --- | --- |
+| 1 | SQLite 单机/同机多进程 | `mcp --meta-dir D` | `FileControlStore` | 10/10 |
+| 2 | PG 单 meta-server | `mcp --meta-store postgres://…/db` | `PgControlStore` | 10/10 |
+| 3 | treedb 单 meta-server | `mcp --meta-dir D --meta-store treedb://a[,b]` | `TreedbControlStore`：定义/密钥本地 SQLite，树在引擎 | 10/10 |
+| 4 | 多 meta-server 分片（SQLite 树） | `mcp --control-server host:port --api-key ID:SECRET` | `RemoteControlStore`：请求发到 ring 成员控制口 | 9/10，`list_view_tree` 回落到 mount/du |
+| 5 | 多 meta-server 分片（PG 后端） | `mcp --meta-store postgres://…/db` | `PgControlStore`：同一 PG schema 池，跨实例并集读树 | 10/10 |
+| 6 | 多 meta-server 分片（treedb + 共享 PG） | `mcp --meta-dir D --meta-store treedb://a,b --control-plane postgres://…/db` | `TreedbControlStore`：定义/密钥走共享 PG，树在引擎 | 10/10 |
+
+`--control-plane` 只与 treedb `--meta-store` 配合；`--control-server` 与本地 `--meta-dir` / `--meta-store` / `--control-plane` 互斥。远程模式下 `--api-key` 是 admin key，服务端自己写 MCP 审计，因此不能叠加 `--require-api-key`。
 
 ### 调用链路
 
-![MCP 架构：AI 客户端启动 grovefs mcp 子进程，通过 stdin/stdout 交换 JSON-RPC，进程调用共用库函数并读写元数据后端](assets/mcp-flow.svg)
+![MCP 架构：AI 客户端启动 grovefs mcp 子进程，通过 stdin/stdout 交换 JSON-RPC，进程本地读写元数据后端，或经远程治理口访问远端服务端](assets/mcp-flow.svg)
 
 核心：客户端拥有 MCP 子进程，工具调用最终复用 CLI 的库函数与元数据契约。 / Core: the client owns the MCP child process, whose tools reuse the CLI library contract and metadata store.
 
@@ -381,6 +398,21 @@ MCP 固定暴露 10 个控制面工具，只操作视图定义与元数据，不
 ```
 
 将 `/data/grovefs` 替换为控制面元数据目录，并确保客户端能找到 `grovefs` 可执行文件。
+
+### 远程治理配置
+
+```json
+{
+  "mcpServers": {
+    "grovefs-remote": {
+      "command": "grovefs",
+      "args": ["mcp", "--control-server", "10.0.0.1:50111", "--api-key", "<id>:<secret>"]
+    }
+  }
+}
+```
+
+把 `10.0.0.1:50111` 替换为 ring 中任一 meta-server 的 `--control-listen` 地址，把 `<id>:<secret>` 替换为 admin key。
 
 ### 一次工具调用
 

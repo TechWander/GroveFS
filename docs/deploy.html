@@ -425,7 +425,7 @@ $G view --control-server 127.0.0.1:50130 --api-key "$K" create --view tbhome
 $G view --control-server 127.0.0.1:50130 --api-key "$K" fork --name lab --base tbhome
 $G view --control-server 127.0.0.1:50130 --api-key "$K" list
 
-<span class="cmt"># ===== ⑥ 存量目录零拷贝入库：这一档 import 认 --meta-store（view/refs/mcp 不认）=====</span>
+<span class="cmt"># ===== ⑥ 存量目录零拷贝入库：这一档 import 认 --meta-store（离线 view/refs 仍不认；MCP 可在 treedb 构建下吃 treedb://）=====</span>
 $G import --meta-dir /srv/meta --meta-store treedb://10.0.0.5:50200 --source /data/seed --view imported1
 
 <span class="cmt"># ===== 客户机：与 SQLite 后端一字不差（线协议不变，坐标只从 manager 解析）=====</span>

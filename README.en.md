@@ -338,15 +338,32 @@ The default bind address is loopback-only. At startup, web calls the control-pla
 - **Inspect audit logs**: filter control-plane calls by account, key, operation, view, and result, and configure the retention window.
 - **Observe storage**: use the Storage page to inspect the tree engine, capacity, and deployment backend.
 
+### Relationship to the six shapes
+
+The web console does not branch by metadata shape. It connects to one meta-server with `--control-listen` enabled. SQLite single-host, PostgreSQL, treedb, multi-meta-server shards, and shared PG control planes are all read through the same control-plane protocol. For shape 4, point web's `--control-server` at any ring member; that meta-server routes the whole-ring view.
+
 ## MCP agent interface
 
 `grovefs mcp` is a stdio child process started on demand by an MCP client, not a resident service, and it does not listen on a port. It uses newline-delimited JSON-RPC 2.0, negotiates MCP `2025-06-18` by default, and accepts `2025-03-26` and `2024-11-05`. Common methods include `initialize`, `ping`, `tools/list`, and `tools/call`, plus resources, prompts, completion, logging, and notifications.
 
-MCP exposes exactly 10 control-plane tools. They operate on view definitions and metadata only: no filesystem is mounted and no object bytes are read or written. The metadata backend can be local SQLite or PostgreSQL; a `--features treedb` build can also consume a treedb URI directly.
+MCP exposes exactly 10 control-plane tools. They operate on view definitions and metadata only: no filesystem is mounted and no object bytes are read or written. The entry point has two binding modes: a local binding opens SQLite, PostgreSQL, or treedb through `--meta-dir`, `--meta-store`, or `--control-plane`; a remote binding sends each tool call to a meta-server control port through `--control-server` and `--api-key`, used for shard rings that one stdio process cannot reach directly.
+
+### Six-shape binding
+
+| # | Shape | MCP startup | Bound store | Tool coverage |
+| --- | --- | --- | --- | --- |
+| 1 | SQLite single-host / same-host multi-process | `mcp --meta-dir D` | `FileControlStore` | 10/10 |
+| 2 | PostgreSQL, one meta-server | `mcp --meta-store postgres://…/db` | `PgControlStore` | 10/10 |
+| 3 | treedb, one meta-server | `mcp --meta-dir D --meta-store treedb://a[,b]` | `TreedbControlStore`: definitions and keys in local SQLite, trees in the engine | 10/10 |
+| 4 | Multi-meta-server shard, SQLite trees | `mcp --control-server host:port --api-key ID:SECRET` | `RemoteControlStore`: requests travel to a ring member's control port | 9/10; `list_view_tree` falls back to mount/du |
+| 5 | Multi-meta-server shard, PostgreSQL backend | `mcp --meta-store postgres://…/db` | `PgControlStore`: same PG schema pool; cross-instance physical trees are unioned | 10/10 |
+| 6 | Multi-meta-server shard, treedb + shared PG | `mcp --meta-dir D --meta-store treedb://a,b --control-plane postgres://…/db` | `TreedbControlStore`: definitions and keys in shared PG, trees in the engine | 10/10 |
+
+`--control-plane` is valid only alongside a treedb `--meta-store`; `--control-server` cannot be combined with local `--meta-dir`, `--meta-store`, or `--control-plane`. In remote mode the admin key passed through `--api-key` is the credential, and the server writes the MCP audit itself, so `--require-api-key` must not be added.
 
 ### Call path
 
-![MCP architecture: an AI client starts the grovefs mcp child process, exchanges JSON-RPC over stdin/stdout, and the process calls shared library functions to read or write the metadata backend](assets/mcp-flow.svg)
+![MCP architecture: an AI client starts the grovefs mcp child process, exchanges JSON-RPC over stdin/stdout, and the process reads or writes metadata locally or sends governance requests to a remote control port](assets/mcp-flow.svg)
 
 核心：客户端拥有 MCP 子进程，工具调用最终复用 CLI 的库函数与元数据契约。 / Core: the client owns the MCP child process, whose tools reuse the CLI library contract and metadata store.
 
@@ -381,6 +398,21 @@ The names and order below match `tools/list`:
 ```
 
 Replace `/data/grovefs` with the control-plane metadata directory and make sure the client can find the `grovefs` executable.
+
+### Remote governance configuration
+
+```json
+{
+  "mcpServers": {
+    "grovefs-remote": {
+      "command": "grovefs",
+      "args": ["mcp", "--control-server", "10.0.0.1:50111", "--api-key", "<id>:<secret>"]
+    }
+  }
+}
+```
+
+Replace `10.0.0.1:50111` with the `--control-listen` address of any ring member, and `<id>:<secret>` with an admin key.
 
 ### One tool call
 
