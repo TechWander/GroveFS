@@ -250,6 +250,11 @@ impl Refs {
 /// Union of every surviving tree's DISTINCT `data_ref` values. A tree that
 /// cannot be opened aborts the scan: skipping it would misreport its blobs as
 /// orphans, and this module's whole contract is "never guess when deleting".
+///
+/// The same contract covers a scan that opens but cannot be FINISHED. Every row
+/// this loop fails to read is a reference that goes missing, and a missing
+/// reference is a delete licence, so a per-row error aborts just like a missing
+/// file does.
 fn collect_refs(meta_root: &Path) -> Result<Refs, String> {
     crate::meta::layout_guard(meta_root)?;
     // A MISSING metadata root enumerates as "no trees", and that empty list is
@@ -276,7 +281,13 @@ fn collect_refs(meta_root: &Path) -> Result<Refs, String> {
         let rows = stmt
             .query_map([], |r| r.get::<_, String>(0))
             .map_err(|e| format!("cannot read view tree {}: {e}", p.display()))?;
-        for dr in rows.flatten() {
+        for dr in rows {
+            let dr = dr.map_err(|e| {
+                format!(
+                    "cannot read every reference in view tree {}: {e}",
+                    p.display()
+                )
+            })?;
             if let Some(base) = layout_base(&dr) {
                 striped.insert(base);
             }
@@ -314,7 +325,11 @@ impl Ledger {
 }
 
 /// Keys the cross-view ledger still books (`holders > 0`). A missing or
-/// table-less ledger means "no holds", never an error.
+/// table-less ledger means "no holds", never an error — but only when the probe
+/// actually ANSWERED. `rusqlite::Error::QueryReturnedNoRows` is the empty result
+/// that means "no such table"; any other failure means the ledger could not be
+/// read at all, and reading it as "no holds" would hand every `Held` blob a
+/// delete ticket on a busy or damaged day.
 fn collect_ledger(meta_root: &Path) -> Result<Ledger, String> {
     let p = crate::meta::control_db_path(meta_root, "refs");
     let mut keys = HashSet::new();
@@ -326,13 +341,20 @@ fn collect_ledger(meta_root: &Path) -> Result<Ledger, String> {
         .map_err(|e| format!("cannot read the ledger {}: {e}", p.display()))?;
     conn.busy_timeout(Duration::from_millis(5000))
         .map_err(|e| format!("cannot configure {}: {e}", p.display()))?;
-    let has_table = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='holders'",
-            [],
-            |_| Ok(()),
-        )
-        .is_ok();
+    let has_table = match conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='holders'",
+        [],
+        |_| Ok(()),
+    ) {
+        Ok(()) => true,
+        Err(rusqlite::Error::QueryReturnedNoRows) => false,
+        Err(e) => {
+            return Err(format!(
+                "cannot probe the ledger {} for its holders table: {e}",
+                p.display()
+            ));
+        }
+    };
     if !has_table {
         return Ok(Ledger { keys, striped });
     }
@@ -342,7 +364,12 @@ fn collect_ledger(meta_root: &Path) -> Result<Ledger, String> {
     let rows = stmt
         .query_map([], |r| r.get::<_, String>(0))
         .map_err(|e| format!("cannot read the ledger {}: {e}", p.display()))?;
-    for dr in rows.flatten() {
+    for dr in rows {
+        // A dropped holder row is a blob that stops looking booked, which the
+        // verdict then reports as a free-to-delete orphan.
+        let dr = dr.map_err(|e| {
+            format!("cannot read every holder in the ledger {}: {e}", p.display())
+        })?;
         if let Some(base) = layout_base(&dr) {
             striped.insert(base);
         }
@@ -507,7 +534,19 @@ fn scan_root(
         }
         Err(e) => return Err(format!("cannot list {}: {e}", blocks.display())),
     };
-    for bucket in rd.flatten() {
+    for bucket in rd {
+        // A dropped bucket hides objects instead of inventing them, so it cannot
+        // cause a deletion — but it does shrink the report, and a report that
+        // under-counts in silence is not one an operator can act on. Say so in
+        // `skipped`, the way every other deliberate pass-over is recorded.
+        let bucket = match bucket {
+            Ok(b) => b,
+            Err(e) => {
+                rep.skipped
+                    .push(format!("{}: readdir: {e}", blocks.display()));
+                continue;
+            }
+        };
         let bp = bucket.path();
         let bmd = match fs::symlink_metadata(&bp) {
             Ok(m) => m,
@@ -530,7 +569,15 @@ fn scan_root(
                 continue;
             }
         };
-        for ent in entries.flatten() {
+        for entry in entries {
+            let ent = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    rep.skipped
+                        .push(format!("{}: readdir: {e}", bp.display()));
+                    continue;
+                }
+            };
             let p = ent.path();
             let md = match fs::symlink_metadata(&p) {
                 Ok(m) => m,
@@ -793,6 +840,105 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("broken.db"), "{err}");
+    }
+
+    /// H6: a damaged ledger must not be read as an EMPTY one. The "does the
+    /// holders table exist" probe used `query_row(..).is_ok()`, so any failure
+    /// — busy, corrupt, unreadable header — answered "nothing is booked", and a
+    /// blob that was only held by the ledger (`Held`, never deleted by design)
+    /// dropped straight through to `Orphan`, which is what `gc --apply` removes.
+    #[test]
+    fn an_unreadable_ledger_is_not_read_as_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("store");
+        let meta = base.join("meta");
+        fs::create_dir_all(meta.join("team")).unwrap();
+        {
+            let e = MetaEngine::open(&meta.join("team/team.db")).unwrap();
+            e.create_node(ROOT_INO, "live", false, Some("k-live"), 0o644, 1000, 1000)
+                .unwrap();
+        }
+        crate::meta::rebuild_ledger(&base).unwrap();
+        fs::write(
+            crate::meta::control_db_path(&base, "refs"),
+            b"not a sqlite database at all, longer than a header",
+        )
+        .unwrap();
+        let blocks = base.join("blocks").join("aa");
+        fs::create_dir_all(&blocks).unwrap();
+        fs::File::create(blocks.join("k-orphan")).unwrap();
+
+        // Before the fix this returned Ok: the ledger read as empty and the scan
+        // went on to hand out verdicts built on it.
+        let err = scan(&base, &[base.clone()], Duration::ZERO).unwrap_err();
+        assert!(err.contains("refs.db"), "{err}");
+    }
+
+    /// H6, the reference side: a row that cannot be read used to be dropped by
+    /// `rows.flatten()`, so the scan reported a smaller `refs` set than the tree
+    /// actually holds and every blob named only by a dropped row became an
+    /// orphan. Partial knowledge is not a delete licence.
+    #[test]
+    fn an_unreadable_reference_row_aborts_the_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("store");
+        let meta = base.join("meta");
+        fs::create_dir_all(meta.join("team")).unwrap();
+        // Hand-written, because the column needs BLOB affinity for the value to
+        // come back as an INTEGER at all: the production schema's TEXT affinity
+        // coerces an integer to text on the way in, and the row then reads fine.
+        {
+            let conn = Connection::open(meta.join("team/team.db")).unwrap();
+            conn.execute("CREATE TABLE node (data_ref BLOB)", [])
+                .unwrap();
+            conn.execute("INSERT INTO node (data_ref) VALUES ('k-live')", [])
+                .unwrap();
+            conn.execute("INSERT INTO node (data_ref) VALUES (12345)", [])
+                .unwrap();
+        }
+        let blocks = base.join("blocks").join("aa");
+        fs::create_dir_all(&blocks).unwrap();
+        for k in ["k-live", "k-second"] {
+            fs::File::create(blocks.join(k)).unwrap();
+        }
+
+        let err = scan(&base, &[base.clone()], Duration::ZERO).unwrap_err();
+        assert!(err.contains("cannot read every reference"), "{err}");
+    }
+
+    /// The other side of the same hunk: "the ledger has no holders table" IS an
+    /// answer, not a failure. A store that has never shared a blob still scans.
+    #[test]
+    fn a_ledger_without_a_holders_table_is_empty_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("store");
+        let meta = base.join("meta");
+        fs::create_dir_all(meta.join("team")).unwrap();
+        {
+            let e = MetaEngine::open(&meta.join("team/team.db")).unwrap();
+            e.create_node(ROOT_INO, "live", false, Some("k-live"), 0o644, 1000, 1000)
+                .unwrap();
+        }
+        fs::create_dir_all(meta.join("_control")).unwrap();
+        let ledger = crate::meta::control_db_path(&base, "refs");
+        // Start from a file we control: the point is a database that exists and
+        // answers the probe with "no such table", which is a fact about the store,
+        // not a read failure.
+        let _ = fs::remove_file(&ledger);
+        Connection::open(&ledger)
+            .unwrap()
+            .execute_batch("CREATE TABLE unrelated (x)")
+            .unwrap();
+        let blocks = base.join("blocks").join("aa");
+        fs::create_dir_all(&blocks).unwrap();
+        fs::File::create(blocks.join("k-live")).unwrap();
+        fs::File::create(blocks.join("k-orphan")).unwrap();
+
+        let rep = scan(&base, &[base.clone()], Duration::ZERO).unwrap();
+        assert_eq!(rep.matched, 1, "k-live is referenced");
+        assert_eq!(rep.held.len(), 0, "an unbooked ledger holds nothing");
+        assert_eq!(rep.orphans.len(), 1);
+        assert_eq!(rep.orphans[0].key, "k-orphan");
     }
 
     #[test]
