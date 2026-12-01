@@ -7237,11 +7237,24 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
                     ui::plural(st.linked + st.copied, "object", "objects")
                 ));
             }
-            // Persist the watermark so the next run prunes unchanged subtrees.
+            // Persist the watermark so the next run prunes unchanged subtrees —
+            // and ONLY for a clean run. A failed entry sits in a directory whose
+            // mtime the prune would walk past, so advancing the mark over failures
+            // would make the next default run skip precisely what the retry exists
+            // to pick up (with --full as the only way back); leaving the previous
+            // mark in place keeps the whole failed window open for rescan.
             if let Some(w) = st.watermark {
-                if let Err(e) = grovefs::import::save_watermark(&mbase, &wm_key, w) {
+                if st.failed == 0 {
+                    if let Err(e) = grovefs::import::save_watermark(&mbase, &wm_key, w) {
+                        ui::warn(&format!(
+                            "import: could not save the incremental watermark: {e}"
+                        ));
+                    }
+                } else {
                     ui::warn(&format!(
-                        "import: could not save the incremental watermark: {e}"
+                        "import: incremental watermark NOT advanced ({} failed), \
+                         the next run rescans them",
+                        ui::plural(st.failed, "entry", "entries")
                     ));
                 }
             }
