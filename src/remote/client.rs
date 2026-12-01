@@ -35,14 +35,28 @@ use crate::stats;
 
 /// Reads at or above this size are split into [`READ_CHUNK`] slices and fetched
 /// concurrently over separate pooled sockets, stitched back in offset order.
+///
+/// Like the write threshold below, this is a per-CALL threshold, and a FUSE mount
+/// never reaches it: the request size the kernel hands the `read` callback is the
+/// kernel's, not the application's. Measured on 5.4 + fuser 0.18 with `MAX_PAGES`
+/// granted, off the kernel mount's `.grove-stats` (`grovefs mount --stats`,
+/// `.build-bin/bench_remote.sh`; the client shell carries no `--stats` of its own
+/// but links this same module), a mounted read arrives as 128 KiB whatever
+/// `dd bs` is — up to 4 MiB — and `io.remote.chunked` stays 0, while a mounted
+/// write arrives as 1 MiB. So mounted streams are parallelized by kernel
+/// readahead and `--threads`, NOT here; this path serves callers that hand the
+/// backend a whole multi-megabyte range themselves (an embedded caller, a
+/// `ShardedBackend` stripe slice). Gated in `tests/remote_roundtrip.rs`.
 pub const CHUNKED_READ_MIN: usize = 1 << 20;
 /// Slice size for chunked reads.
 pub const READ_CHUNK: usize = 1 << 20;
 /// Writes at or above this size are split into [`WRITE_CHUNK`] slices shipped
 /// concurrently. Note: through a FUSE mount a single `write` callback never
-/// exceeds `max_write` (1 MiB, negotiated in `init`), so the chunked write path
-/// serves direct backend users (e.g. a future ShardedBackend fan-out) rather
-/// than pretending mounted streams are parallelized here.
+/// exceeds `max_write` (1 MiB measured on 5.4 even though the mount asks for
+/// 4 MiB, so the page cap binds — see [`CHUNKED_READ_MIN`] above for the read
+/// side and for how that was measured), so the chunked write path serves direct
+/// backend users (e.g. a ShardedBackend fan-out) rather than pretending mounted
+/// streams are parallelized here.
 pub const CHUNKED_WRITE_MIN: usize = 4 << 20;
 /// Slice size for chunked writes.
 pub const WRITE_CHUNK: usize = 4 << 20;
