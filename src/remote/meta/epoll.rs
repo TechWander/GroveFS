@@ -824,7 +824,42 @@ pub fn spawn(
     Ok(joins)
 }
 
+/// [`EventLoop::new`] 启动期间已拿到手、但还没交到 `EventLoop` 名下的两只裸 fd。
+///
+/// 本文件其余的 fd 都有 `TcpStream`/`TcpListener` 替它拿着，只有这两只没有：`epoll_create1`
+/// 返回的就是个号码，而 `into_raw_fd` 把 listener 那份 dup 的持有者丢掉了。所以
+/// 「启动失败时把前面的步骤逐项收回」（`spawn` 里对唤醒 fd 与 worker 池已经守着的同
+/// 一条纪律）在这里只能显式做，而显式做最容易漏一步，于是交给一个 `Drop`。
+///
+/// `wake_fd` 故意不在里面：它的号码同时存在于 `Shared::wakes`，别的循环还会往里 poke，
+/// 本循环无权关掉它（与 [`spawn`] 的「那条没起来的循环的唤醒 fd 不能关」同一条）。
+struct StartFds {
+    ep: RawFd,
+    listen: RawFd,
+}
+
+impl StartFds {
+    /// 启动成功：交出两只 fd 的所有权，`Drop` 不再收回。
+    fn disarm(self) -> (RawFd, RawFd) {
+        let taken = (self.ep, self.listen);
+        std::mem::forget(self);
+        taken
+    }
+}
+
+impl Drop for StartFds {
+    fn drop(&mut self) {
+        for fd in [self.ep, self.listen] {
+            let _ = unsafe { libc::close(fd) };
+        }
+    }
+}
+
 impl EventLoop {
+    /// 建一只循环：`epoll` 实例 + 已 dup 的 listener + 本循环的唤醒 fd。
+    ///
+    /// 任何一步失败都不留下裸 fd（见 [`StartFds`]）——`into_raw_fd` 之后 listener 那份
+    /// dup 已经没有 Rust 持有者，漏掉一次就是永久少一只 fd，而且那只 fd 还继续占着端口。
     fn new(
         listener: TcpListener,
         from_gov: bool,
@@ -834,10 +869,21 @@ impl EventLoop {
         rt: Arc<MetaRuntime>,
     ) -> io::Result<Self> {
         let ep = epoll_create()?;
-        listener.set_nonblocking(true)?;
-        let listen_fd = listener.into_raw_fd();
-        epoll_set(ep, listen_fd, false)?;
-        epoll_set(ep, wake_fd, false)?;
+        if let Err(e) = listener.set_nonblocking(true) {
+            let _ = unsafe { libc::close(ep) };
+            return Err(e);
+        }
+        let fds = StartFds {
+            ep,
+            listen: listener.into_raw_fd(),
+        };
+        // 两只 fd 从这里开始归 `fds` 管：注册失败就整批收回，成功才 `disarm` 交出去。
+        if let Err(e) = epoll_set(fds.ep, fds.listen, false)
+            .and_then(|_| epoll_set(fds.ep, wake_fd, false))
+        {
+            return Err(e); // `fds` 在此 drop：两只一起关
+        }
+        let (ep, listen_fd) = fds.disarm();
         Ok(Self {
             ep,
             listen_fd,
@@ -1886,6 +1932,99 @@ mod tests {
             .read(&mut sink)
             .expect_err("the socket must be closed even though the unsubscribe step blew up");
         assert_eq!(e.kind(), io::ErrorKind::ConnectionReset);
+    }
+
+    /// 一只 fd 背后面那个文件的身份（`(st_dev, st_ino)`）。`fstat` 失败（号码已关）就
+    /// 没有身份可比。对 socket 与 epoll 实例同样适用：两者在内核里都是可 stat 的对象。
+    fn identity(fd: RawFd) -> Option<(u64, u64)> {
+        let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
+        if unsafe { libc::fstat(fd, &mut st) } == 0 {
+            Some((st.st_dev, st.st_ino))
+        } else {
+            None
+        }
+    }
+
+    /// 这只号码现在是不是仍指回 `was`。被复用成别的对象时答 `false`——而那正是本用例
+    /// 要的判据形状。用「号码空不空」（`fcntl(F_GETFD)`）则不行：376 条用例并行跑时，
+    /// 刚释放的号会在几微秒里被别的测试占走（实测撞响过一次），而号码被占走与新号
+    /// 撞上都只会让 `fstat` 给出另一个身份，不会假报成「仍是我们那只」。
+    fn is_still(fd: RawFd, was: &(u64, u64)) -> bool {
+        identity(fd) == Some(*was)
+    }
+
+    /// [`StartFds`] 是 `EventLoop::new` 唯一的失败收回入口，所以它必须把**取到的每一只**
+    /// 都关掉：少关一只，就是每次启动失败永久少一只 fd。
+    #[test]
+    fn the_start_guard_closes_every_fd_it_took() {
+        let mut pipe = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let (ep, listen) = (pipe[0], pipe[1]);
+        let (e_id, l_id) = (
+            identity(ep).expect("the fixture pipe is statable"),
+            identity(listen).expect("the fixture pipe is statable"),
+        );
+
+        drop(StartFds { ep, listen });
+        assert!(
+            !is_still(ep, &e_id),
+            "the guard left the epoll fd behind on a failed start"
+        );
+        assert!(
+            !is_still(listen, &l_id),
+            "the guard left the dup'd listener behind: it keeps holding the port"
+        );
+
+        // `disarm` 是成功路径：它必须交出而非关掉。
+        assert_eq!(unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let (k, l) = StartFds {
+            ep: pipe[0],
+            listen: pipe[1],
+        }
+        .disarm();
+        let (k_id, l_id2) = (identity(k), identity(l));
+        assert!(
+            k_id.is_some() && l_id2.is_some(),
+            "disarm must not close what it handed over"
+        );
+        let _ = unsafe { libc::close(k) };
+        let _ = unsafe { libc::close(l) };
+    }
+
+    /// 生产路径上的那一半：`EventLoop::new` 在**最后一步**注册失败时，真的要把已经交出
+    /// 的 listener fd 还回去。注入方式是真号码失效——把 `wake_fd` 递成 `-1`，`epoll_ctl`
+    /// 必然 `EBADF`，而前两步都已经拿到了 fd。`ep` 那一只在上面那个用例里钉。
+    #[test]
+    fn a_loop_that_fails_to_register_gives_the_listener_fd_back() {
+        let dir = tempfile::Builder::new()
+            .prefix("yf_loop_fdback_")
+            .tempdir()
+            .unwrap();
+        let (raw, _stop) = super::super::server_ext::test_rt_stoppable(dir.path());
+        let shared = Arc::new(Shared {
+            conns: Mutex::new(HashMap::new()),
+            dirty: (0..LOOPS).map(|_| Mutex::new(Vec::new())).collect(),
+            wakes: Vec::new(),
+            next_id: AtomicU64::new(1),
+            pool: Pool {
+                tx: Vec::new(),
+                rr: AtomicU64::new(0),
+            },
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listen_fd = listener.as_raw_fd();
+        let id = identity(listen_fd).expect("the fixture listener is statable");
+
+        // `EventLoop` 没有 `Debug`（它握着裸 fd 与运行时），所以拿不上 `expect_err`。
+        let e = match EventLoop::new(listener, false, 0, -1, shared, Arc::new(raw)) {
+            Ok(_) => panic!("a -1 wake fd cannot be registered"),
+            Err(e) => e,
+        };
+        assert_eq!(e.raw_os_error(), Some(libc::EBADF));
+        assert!(
+            !is_still(listen_fd, &id),
+            "the failed start kept the dup'd listener open: it goes on holding the port"
+        );
     }
 
     /// 记账纪律：计数只有一个入口（[`note_loop_panic`]），所以日志里的 `caught #<n>`
