@@ -152,6 +152,46 @@ pub struct FsStat {
     pub namemax: u32, // max filename length
 }
 
+/// Longest object key we accept, in bytes.
+///
+/// A uuid is 36 and the striping form prefixes `s<n>:<stripe>[:<fp>]:` to it, so
+/// a real key never reaches 80. The cap is here to bound the name a bucket
+/// directory has to hold, well inside `NAME_MAX`.
+const MAX_KEY_BYTES: usize = 128;
+
+/// The one shape an object key may have: a single filesystem component that can
+/// be joined under `<root>/blocks/<bucket>/`, never a path.
+///
+/// Every backend resolves a key by JOINING it under its own root, and
+/// `Path::join` is not a naive append: an absolute operand REPLACES the root, and
+/// a `..` component climbs out of it. So such a key is not an unusual name but a
+/// direction change — one of them is enough to read, create or unlink a file
+/// anywhere the storage process is allowed to.
+///
+/// Nothing grovefs generates needs the extra shapes: [`StorageBackend::new_key`]
+/// yields a uuid, the striping backend wraps it as `s<n>:<stripe>[:<fp>]:<uuid>`
+/// and a chunk object appends `#<index>` to its base. The legal set is therefore
+/// closed and small enough to state exactly, which is why this is a whitelist and
+/// not a search for `/`. `.` and `..` are the two whitelist-shaped names that are
+/// still not names — they are the directory itself and its parent — so they are
+/// excluded by hand.
+///
+/// Where it applies: at the boundaries where a key arrives from OUTSIDE the
+/// process — the data server decoding a frame, and the local backend turning the
+/// key into a path. Not inside [`StorageBackend::new_key`]: keys are persisted in
+/// `node.data_ref` and replayed for the life of a store, so the rule has to be
+/// enforced where a stored or wire-supplied key is read back, which is exactly
+/// where the join happens.
+pub fn is_object_key(key: &str) -> bool {
+    !key.is_empty()
+        && key != "."
+        && key != ".."
+        && key.len() <= MAX_KEY_BYTES
+        && key
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b':' | b'#'))
+}
+
 /// Minimal, POSIX-oriented blob/object interface the rest of the system relies on.
 /// Implementations must be `Send + Sync` because fuser serves requests on a
 /// thread pool.
@@ -276,3 +316,52 @@ pub fn open_local_roots(roots: &[std::path::PathBuf]) -> io::Result<Box<dyn Stor
 pub use sharded::UnstripedGuard;
 #[cfg(feature = "native")]
 pub use sharded::{ShardedBackend, STRIPE_BYTES};
+
+#[cfg(test)]
+mod tests {
+    use super::is_object_key;
+
+    /// Every key shape the data plane actually generates must pass, or the gate
+    /// would be an outage waiting for the first striped mount.
+    #[test]
+    fn the_shapes_the_data_plane_generates_are_keys() {
+        for k in [
+            "f0739fca-5dfd-4b92-8ed0-2995f070dcdc",
+            "f0739fca5dfd4b928ed02995f070dcdc",
+            "f0739fca-5dfd-4b92-8ed0-2995f070dcdc#1234",
+            "s2:1024:f0739fca-5dfd-4b92-8ed0-2995f070dcdc",
+            "s4:16777216:692558b056101a44:f0739fca-5dfd-4b92-8ed0-2995f070dcdc",
+            "s4:16777216:692558b056101a44:f0739fca-5dfd-4b92-8ed0-2995f070dcdc#9",
+            "obj1",
+            "aa",
+        ] {
+            assert!(is_object_key(k), "{k:?} must be a usable key");
+        }
+    }
+
+    /// The shapes that stop being a name and start being a direction.
+    #[test]
+    fn a_key_never_names_a_place_outside_its_bucket() {
+        for k in [
+            "",
+            ".",
+            "..",
+            "../evil",
+            "../../etc/passwd",
+            "/etc/passwd",
+            "/",
+            "blocks/aa",
+            "a//b",
+            "k\0live",
+            "k live",
+            "k\nlive",
+            "k\\live",
+            "k\u{e6}\u{b4}\u{bb}",
+            &"x".repeat(129),
+        ] {
+            assert!(!is_object_key(k), "{k:?} is not a single bucket component");
+        }
+        // The cap is a bound, not a snare: the longest real key fits with room.
+        assert!(is_object_key(&"x".repeat(128)));
+    }
+}

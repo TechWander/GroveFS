@@ -29,6 +29,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
 use std::io;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -163,6 +164,21 @@ impl LocalBackend {
         self.bucket_path(key)
     }
 
+    /// [`Self::bucket_path`] behind the key contract: the joined path, or
+    /// `EINVAL` for a key that is not a single bucket component.
+    ///
+    /// This is the only place the IO path turns a key into a path, so it is where
+    /// the shape rule ([`super::is_object_key`]) has to bite: `join` honours an
+    /// absolute operand by dropping the root and `..` by going up, so one such key
+    /// read from `node.data_ref` or off the wire would name a file outside this
+    /// storage root. Every method below reaches the disk through here.
+    fn checked_path(&self, key: &str) -> io::Result<PathBuf> {
+        if !super::is_object_key(key) {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        Ok(self.bucket_path(key))
+    }
+
     /// Return the cached handle for `key`, opening the file if needed.
     ///
     /// The returned `Arc` pins the fd for the caller's whole operation; the
@@ -180,9 +196,14 @@ impl LocalBackend {
         // handles to one inode, and `or_insert` below keeps only the first while
         // the loser's handle closes as its `Arc` drops. Nothing in the write
         // path depends on a file position, so either handle is usable.
-        let bucket = self.bucket_path(key);
+        let bucket = self.checked_path(key)?;
         let mut opts = OpenOptions::new();
         opts.read(true).write(true);
+        // Never resolve through a symlink: an object is a regular file this
+        // backend created, and a link planted in a bucket directory would
+        // otherwise redirect every read and write (and the `O_CREAT` of a new one)
+        // to whatever the storage process may open outside the root.
+        opts.custom_flags(libc::O_NOFOLLOW);
         if create {
             opts.create(true);
         }
@@ -334,7 +355,7 @@ impl StorageBackend for LocalBackend {
         // underneath a live pread/pwrite would let the number be recycled by an
         // unrelated object.
         let _ = self.fds.write().remove(key);
-        let path = self.bucket_path(key);
+        let path = self.checked_path(key)?;
         if path.exists() {
             fs::remove_file(path)?;
         }
@@ -342,7 +363,7 @@ impl StorageBackend for LocalBackend {
     }
 
     fn import_at(&self, key: &str, src: &Path) -> io::Result<Imported> {
-        let dst = self.bucket_path(key);
+        let dst = self.checked_path(key)?;
         if let Some(d) = dst.parent() {
             fs::create_dir_all(d)?;
         }
@@ -630,6 +651,102 @@ mod tests {
             "chunk family stacked in {} buckets",
             chunk_buckets.len()
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// H7: a key is a FILENAME, not a path. Before the gate, `bucket_path` handed
+    /// `join` whatever arrived — and `join` replaces the whole root for an
+    /// absolute operand and climbs a level for `..`. So a key read out of
+    /// `node.data_ref`, or one sent by a client to a data-server, addressed a file
+    /// OUTSIDE the storage root: read it, overwrite it, unlink it.
+    #[test]
+    fn a_key_that_is_not_a_single_component_never_reaches_the_disk() {
+        let root = tmp_root("keyshape");
+        let be = LocalBackend::new(&root).unwrap();
+        let victim = format!("grovefs_h7_victim_{}.bin", std::process::id());
+        let target = std::env::temp_dir().join(&victim);
+        let _ = fs::remove_file(&target);
+
+        for key in [
+            String::new(),
+            ".".into(),
+            "..".into(),
+            "../escape".into(),
+            "blocks/aa".into(),
+            target.to_str().unwrap().to_string(),
+            "k\0live".into(),
+            "x".repeat(129),
+        ] {
+            for (what, r) in [
+                ("create", be.create(&key).map(|_| ())),
+                ("write", be.write(&key, 0, b"x").map(|_| ())),
+                ("read", be.read(&key, 0, 1).map(|_| ())),
+                ("len", be.len(&key).map(|_| ())),
+                ("truncate", be.truncate(&key, 0).map(|_| ())),
+                ("remove", be.remove(&key)),
+            ] {
+                let e = r.expect_err(&format!("{what} accepted the key {key:?}"));
+                assert_eq!(
+                    e.raw_os_error(),
+                    Some(libc::EINVAL),
+                    "{what} {key:?} must report EINVAL, got {e}"
+                );
+            }
+        }
+        // Not merely "the call failed": the escaped-to file was never created.
+        assert!(
+            !target.exists(),
+            "an absolute key still reached the filesystem at {}",
+            target.display()
+        );
+
+        // The shapes the mount and the striping layer really use must all work.
+        for key in [
+            "3f2a1b4c-0000-4000-8000-000000000000",
+            "3f2a1b4c-0000-4000-8000-000000000000#12",
+            "s2:1024:692558b056101a44:3f2a1b4c-0000-4000-8000-000000000000",
+        ] {
+            be.create(key).unwrap();
+            be.write(key, 0, b"hello").unwrap();
+            assert_eq!(be.len(key).unwrap(), 5, "usable key {key:?} was blocked");
+            assert_eq!(be.read(key, 0, 5).unwrap(), b"hello");
+            be.remove(key).unwrap();
+        }
+        let _ = fs::remove_file(&target);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The other half of the same defense: a link that got INTO a bucket by other
+    /// means (a restore, a shared disk, a hand-planted file) must not be resolved
+    /// through. The key gate stops `..` from leaving the root; `O_NOFOLLOW` stops
+    /// an object name that points somewhere else from moving bytes out of the
+    /// storage root.
+    #[test]
+    fn an_object_never_resolves_through_a_symlink() {
+        let root = tmp_root("nofollow");
+        let be = LocalBackend::new(&root).unwrap();
+        let victim = std::env::temp_dir().join(format!(
+            "grovefs_h7b_victim_{}.bin",
+            std::process::id()
+        ));
+        fs::write(&victim, b"precious").unwrap();
+        let key = "link-key";
+        std::os::unix::fs::symlink(&victim, be.object_path(key)).unwrap();
+
+        // The key itself is well-formed, so this reaches the open and the open
+        // is what refuses.
+        let e = be.read(key, 0, 4).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ELOOP), "read followed a link");
+        let e = be.create(key).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ELOOP), "create went through a link");
+        assert_eq!(
+            fs::read(&victim).unwrap(),
+            b"precious",
+            "the link target must not be touched"
+        );
+
+        let _ = fs::remove_file(be.object_path(key));
+        let _ = fs::remove_file(&victim);
         let _ = fs::remove_dir_all(&root);
     }
 

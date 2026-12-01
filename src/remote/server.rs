@@ -9,7 +9,7 @@
 
 use super::proto;
 use crate::backend::StorageBackend;
-use libc::{EACCES, EIO, ENOSYS, EROFS};
+use libc::{EACCES, EINVAL, EIO, ENOSYS, EROFS};
 use parking_lot::RwLock;
 use std::io::{self, BufReader};
 use std::net::{TcpListener, TcpStream};
@@ -833,6 +833,16 @@ fn dispatch(backend: &dyn StorageBackend, op: u8, body: &[u8]) -> (i32, u64, Vec
         Ok(k) => k,
         Err(_) => return (EIO, 0, Vec::new()),
     };
+    // A key becomes a PATH inside every backend (`<root>/blocks/<bucket>/join(key)`),
+    // and `join` lets an absolute operand replace the root and a `..` component
+    // climb out of it. This is the frame boundary, i.e. the one place a key can be
+    // arbitrary, so it is judged against the same rule the local backend applies
+    // (`crate::backend::is_object_key`) rather than trusting the client to only
+    // ask for keys it was handed. EINVAL and not EACCES: the request does not name
+    // something forbidden, it is not a name at all.
+    if !crate::backend::is_object_key(&key) {
+        return (EINVAL, 0, Vec::new());
+    }
     match op {
         proto::OP_CREATE => err_only(backend.create(&key)),
         proto::OP_LEN => match backend.len(&key) {
@@ -902,7 +912,7 @@ mod tests {
     use super::Fence;
     // The wire-decoding tests below need the dispatcher and its errno imports;
     // the pre-existing `Fence` cases only pulled in the one name they used.
-    use super::{dispatch, proto, EIO};
+    use super::{dispatch, proto, EINVAL, EIO};
     use std::path::PathBuf;
 
     /// A fresh claim wins: `prev` (0) < sender, and the token advances.
@@ -1162,6 +1172,49 @@ mod tests {
         torn.extend_from_slice(&[0, 0, 0]);
         assert_eq!(dispatch(&be, proto::OP_TRUNC, &torn).0, EIO);
         assert_eq!(be.len(key).unwrap(), 5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// H7: the key on the wire becomes a PATH inside the backend
+    /// (`<root>/blocks/<bucket>/join(key)`), and `join` honours an absolute operand
+    /// and a `..`. The frame decoder is where a client-controlled name arrives, so
+    /// it is where the single-component rule is enforced — with EINVAL, because the
+    /// request is not a name at all rather than a name the server denies.
+    #[test]
+    fn a_key_that_escapes_the_bucket_is_refused_at_the_frame() {
+        use crate::backend::StorageBackend;
+        let (dir, be) = scratch_backend("keyshape");
+        let victim = std::env::temp_dir().join(format!(
+            "grovefs_wire_h7_{}.bin",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&victim);
+
+        for key in ["..", "../../escape", "blocks/aa", victim.to_str().unwrap()] {
+            for op in [proto::OP_CREATE, proto::OP_WRITE, proto::OP_REMOVE, proto::OP_LEN] {
+                let mut body = Vec::new();
+                proto::put_key(&mut body, key);
+                proto::put_u64(&mut body, 0);
+                proto::put_u32(&mut body, 1);
+                let (st, _, _) = dispatch(&be, op, &body);
+                assert_eq!(st, EINVAL, "op {op} accepted the key {key:?}");
+            }
+        }
+        assert!(
+            !victim.exists(),
+            "an absolute key still reached {}",
+            victim.display()
+        );
+
+        // Control: a real object key answers normally, so a red run above cannot
+        // be the op being dead.
+        be.create("obj3").unwrap();
+        be.write("obj3", 0, b"abcd").unwrap();
+        let mut body = Vec::new();
+        proto::put_key(&mut body, "obj3");
+        let (st, n, _) = dispatch(&be, proto::OP_LEN, &body);
+        assert_eq!((st, n), (0, 4));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
