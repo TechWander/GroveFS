@@ -366,7 +366,14 @@ pub fn duration_secs(ttl: &str) -> Result<Option<i64>, String> {
     if t.is_empty() || t == "never" || t == "none" || t == "0" {
         return Ok(None);
     }
-    let (digits, unit) = t.split_at(t.len() - 1);
+    // Peel the unit off the LAST CHARACTER OF THE STRING, not off byte `len - 1`:
+    // a multi-byte tail (`30秒`, or a stray full-width digit) makes `split_at(len
+    // - 1)` land inside a code point and panic the whole CLI. Refusing with the
+    // same wording as any other bad unit is the correct answer there.
+    let Some((cut, _)) = t.char_indices().next_back() else {
+        return Ok(None); // unreachable: the empty spellings are handled above
+    };
+    let (digits, unit) = t.split_at(cut);
     let n: i64 = digits.parse().map_err(|_| {
         format!("bad ttl '{ttl}': expected a count and a unit, like 45m, 24h or 7d")
     })?;
@@ -375,17 +382,24 @@ pub fn duration_secs(ttl: &str) -> Result<Option<i64>, String> {
             "bad ttl '{ttl}': the count must be positive (or `never`)"
         ));
     }
+    // Checked: `n * 86400` on an operator typo (`9999999999999d`) must not wrap
+    // into a small or negative deadline that then gets stored as truth. Release
+    // builds wrap silently, so a key minted "forever" would expire immediately —
+    // or, worse, expire at some unrelated future instant nobody asked for.
     let secs = match unit {
-        "s" => n,
-        "m" => n * 60,
-        "h" => n * 3600,
-        "d" => n * 86400,
+        "s" => Some(n),
+        "m" => n.checked_mul(60),
+        "h" => n.checked_mul(3_600),
+        "d" => n.checked_mul(86_400),
         other => {
             return Err(format!(
                 "bad ttl '{ttl}': unit '{other}' is unknown — use s(econds), m(inutes), h(ours) or d(ays), or `never`"
             ))
         }
-    };
+    }
+    .ok_or_else(|| {
+        format!("bad ttl '{ttl}': {digits}{unit} is larger than any deadline can hold")
+    })?;
     Ok(Some(secs))
 }
 
@@ -1681,6 +1695,32 @@ pub const KEY_RECHECK: std::time::Duration = std::time::Duration::from_millis(10
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The TTL parser must never panic on what an operator can type, and must
+    /// never invent a deadline out of an overflowing multiplication.
+    #[test]
+    fn duration_secs_refuses_without_ever_panicking() {
+        // Ordinary spellings.
+        assert_eq!(duration_secs("30m").unwrap(), Some(1800));
+        assert_eq!(duration_secs("24h").unwrap(), Some(86400));
+        assert_eq!(duration_secs("7d").unwrap(), Some(604800));
+        assert_eq!(duration_secs("45s").unwrap(), Some(45));
+        for never in ["", "never", "none", "0"] {
+            assert_eq!(duration_secs(never).unwrap(), None, "'{never}' = no deadline");
+        }
+        // A multi-byte unit used to be sliced at `len - 1`, i.e. inside a code
+        // point: that panicked instead of refusing.
+        for odd in ["30\u{79d2}", "\u{65e5}", "7\u{ff24}", "\u{1f600}"] {
+            let e = duration_secs(odd).err().expect("must refuse, not panic");
+            assert!(e.starts_with("bad ttl '"), "{e}");
+        }
+        // Overflow: i64 seconds, not a wrapped value.
+        let e = duration_secs("9223372036854775807d").unwrap_err();
+        assert!(e.contains("larger than any deadline"), "{e}");
+        // Non-numeric counts keep the original wording verbatim.
+        assert!(duration_secs("abc").unwrap_err().contains("expected a count and a unit"));
+        assert!(duration_secs("0m").unwrap_err().contains("must be positive"));
+    }
 
     #[cfg(feature = "treedb")]
     #[test]
