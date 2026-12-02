@@ -34,6 +34,33 @@ pub const MAGIC: u32 = 0x5948_4653; // "YHFS"
 /// declaring more is rejected outright rather than eagerly allocated.
 pub const MAX_FRAME: usize = 1 << 28; // 256 MiB
 
+/// Upper bound on the byte length a single `OP_READ` may ask for.
+///
+/// Every legitimate reader on this wire is the chunking client: `read` keeps one
+/// call under `CHUNKED_READ_MIN` and the chunked path asks for exactly
+/// `READ_CHUNK`, so a real frame has never declared more than
+/// 1 MiB — 8 MiB leaves room for those constants to move without a protocol
+/// change. The bound exists because the server builds its answer as
+/// `vec![0u8; len]` BEFORE it looks at the file, and the field is a raw `u32`:
+/// uncapped, one request from any peer that cleared the token gate makes a
+/// data-server eagerly allocate and zero up to 4 GiB, and a handful of such
+/// connections exhausts the node. Same reasoning as [`MAX_FRAME`], applied to a
+/// length declared INSIDE a frame rather than in its header.
+///
+/// Over-sized asks are REFUSED (`EINVAL`), never clamped: a clamped answer comes
+/// back short, and a short read means end-of-file to the caller, so trimming
+/// silently would report an object as ended when more bytes sit behind it.
+pub const MAX_READ_REQ: usize = 8 << 20;
+
+/// Fewest body bytes one [`put_key`]-framed entry can occupy: the `u16` length
+/// prefix, with an empty key (which is a legal value — `OP_OPEN` carries one for
+/// a server with no token, `OP_BATCH_LEN` for a nameless object).
+///
+/// A decoder that is about to reserve per-entry space uses this to ask the only
+/// question it can answer before parsing: could this frame physically hold the
+/// number of entries it declares?
+pub const MIN_KEY_ENTRY: usize = 2;
+
 pub const OP_CREATE: u8 = 1;
 pub const OP_READ: u8 = 2;
 pub const OP_WRITE: u8 = 3;
@@ -153,13 +180,25 @@ pub fn is_data_write(op: u8) -> bool {
 /// the sole externally-supplied one — the handshake token — is validated at the
 /// connect boundary. The debug_assert pins the invariant for tests/debug builds
 /// so a future caller that violates it fails loudly rather than silently
-/// corrupting a frame; the on-wire format is intentionally left at u16.
+/// corrupting a frame; the on-wire format is intentionally left at u16. In a
+/// release build the length is clamped to what the prefix can state INSTEAD of
+/// wrapping, because a wrapped prefix declares fewer bytes than are written and
+/// the receiver then reads the remainder of the key as the next fields — that
+/// desynchronizes the whole pooled connection, which is worse than the wrong key
+/// the truncated form will fail as. Reachable only from a peer-supplied string
+/// (an `OP_LIST` cursor echoed back by way of `ShardedBackend`'s `"{idx}:"`
+/// prefixing), which is exactly the input a `debug_assert` cannot police.
 pub fn put_key(buf: &mut Vec<u8>, key: &str) {
     let k = key.as_bytes();
     debug_assert!(
         k.len() <= u16::MAX as usize,
         "put_key: key exceeds u16 length prefix"
     );
+    let k = if k.len() > u16::MAX as usize {
+        &k[..u16::MAX as usize]
+    } else {
+        k
+    };
     buf.extend_from_slice(&(k.len() as u16).to_be_bytes());
     buf.extend_from_slice(k);
 }

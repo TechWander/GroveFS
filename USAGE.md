@@ -4230,6 +4230,9 @@ grovefs view --control-server 192.168.1.10:50111 --api-key '<id>:<secret>' list 
 | --- | --- |
 | MAGIC | `0x5948_4653` = ASCII **"YHFS"** |
 | MAX_FRAME | `1<<28` = **256 MiB**——超限直接断连,不拆包 |
+| MAX_READ_REQ | `8<<20` = **8 MiB**——`OP_READ` 一帧能声明的读取上限,超限回 `EINVAL` 而**不夹取**(夹短即"读到 EOF",会把后面还有字节的对象报成已结束);客户端每片只请 1 MiB,碰不到这条线 |
+| 帧内数量 | 带条数前缀的帧(`OP_BATCH_LEN` 的 count、`OP_LIST` 回包的行数、`M_TREE_DUMP` 的节点数)先按「这一帧物理上装得下这么多条吗」验,装不下就是帧错误(`EINVAL` / 报错)而不是照 `u32` 声明去 `with_capacity`——四条字节能让一个进程因分配失败而 abort |
+| key 前缀 | `u16` 长度。超 `u16::MAX` 的键在 release 构建被**夹到前缀能声明的字节数**(帧仍可解析,该 op 按错键失败),debug 构建由 `debug_assert` 直接拦住——回绕会少声明字节数,把键的尾巴读成后面几个字段,整条池化连接从此错位 |
 | 数据面操作码 | `OP_CREATE=1` … `OP_FENCE=10`(create/read/write/len/truncate/remove/import_at/statvfs/open/fence) |
 | 元数据面操作码 | `M_OPEN=16` … `M_READDIRP=37`(open/ping/lookup/getattr/…/readdirp 分页) |
 | 写意图前缀 | 五帧 `OP_WRITE/TRUNCATE/REMOVE/IMPORT_AT/FENCE` 体内带 `[u64 epoch]` 前缀,供 `--witness`/备节点门控陈旧节点的重放(§5.5) |

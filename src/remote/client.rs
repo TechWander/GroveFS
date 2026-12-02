@@ -733,24 +733,7 @@ impl StorageBackend for RemoteBackend {
         if status != 0 {
             return Err(io::Error::from_raw_os_error(status));
         }
-        let mut i = 0usize;
-        let n = proto::read_u32(&data, &mut i)? as usize;
-        let mut rows = Vec::with_capacity(n);
-        for _ in 0..n {
-            let key = proto::get_key(&data, &mut i)?;
-            let size = proto::read_u64(&data, &mut i)?;
-            let mtime_secs = proto::read_u64(&data, &mut i)? as i64;
-            rows.push(ObjectRow {
-                key,
-                size,
-                mtime_secs,
-            });
-        }
-        let next = proto::get_key(&data, &mut i)?;
-        Ok(ObjectPage {
-            rows,
-            next: if next.is_empty() { None } else { Some(next) },
-        })
+        decode_object_page(&data)
     }
 
     fn statvfs(&self) -> io::Result<FsStat> {
@@ -776,6 +759,50 @@ impl StorageBackend for RemoteBackend {
             namemax: field(6) as u32,
         })
     }
+}
+
+/// One `OP_LIST` response payload -> a page. Layout (see [`proto::OP_LIST`]):
+/// `[u32 count]`, `count` x `[key][u64 size][u64 mtime_secs]`, `[key next]`.
+///
+/// Free of `self` so the framing rules are testable without a data-server on the
+/// other end: everything below is decided by bytes the PEER chose.
+fn decode_object_page(data: &[u8]) -> io::Result<ObjectPage> {
+    let mut i = 0usize;
+    let n = proto::read_u32(data, &mut i)? as usize;
+    // `n` is how many rows the peer says it packed, and `rows` reserves for it
+    // below. A row cannot be smaller than an empty key plus the two u64s (18
+    // bytes), so a count the payload cannot physically hold is a framing error,
+    // and reserving for it anyway (a raw u32 asks for up to 4 billion rows) aborts
+    // the process on the allocation instead of reporting the bad page. The audit
+    // tools reach `gc`/`du` through this call and a mount links this same module,
+    // so the size of that crash is not a server-side decision. `nodes_from` in
+    // the meta client already clamps the same way.
+    const MIN_ROW: usize = proto::MIN_KEY_ENTRY + 8 + 8;
+    if n > (data.len() - i) / MIN_ROW {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "proto: list page declares {n} rows in {} payload bytes",
+                data.len() - i
+            ),
+        ));
+    }
+    let mut rows = Vec::with_capacity(n);
+    for _ in 0..n {
+        let key = proto::get_key(data, &mut i)?;
+        let size = proto::read_u64(data, &mut i)?;
+        let mtime_secs = proto::read_u64(data, &mut i)? as i64;
+        rows.push(ObjectRow {
+            key,
+            size,
+            mtime_secs,
+        });
+    }
+    let next = proto::get_key(data, &mut i)?;
+    Ok(ObjectPage {
+        rows,
+        next: if next.is_empty() { None } else { Some(next) },
+    })
 }
 
 fn status_to_io(status: i32) -> io::Result<()> {
@@ -807,5 +834,63 @@ fn refusal_text(data: &[u8], fallback: &str) -> String {
         fallback.to_string()
     } else {
         String::from_utf8_lossy(data).into_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The server packs one page per `LIST_LIMIT_MAX` rows at most, so a
+    /// well-formed page must decode whatever the count says — the guard below
+    /// may never be the thing that trims a legitimate answer.
+    #[test]
+    fn a_well_formed_page_decodes_every_row_and_the_cursor() {
+        let mut d = Vec::new();
+        proto::put_u32(&mut d, 2);
+        proto::put_key(&mut d, "k1");
+        proto::put_u64(&mut d, 10);
+        proto::put_u64(&mut d, 1700000000);
+        proto::put_key(&mut d, ""); // the empty key is a legal row, 18 bytes
+        proto::put_u64(&mut d, 0);
+        proto::put_u64(&mut d, 0);
+        proto::put_key(&mut d, "cursor/2");
+        let page = decode_object_page(&d).expect("a consistent page must decode");
+        assert_eq!(page.rows.len(), 2);
+        assert_eq!(page.rows[0].size, 10);
+        assert_eq!(page.rows[1].key, "");
+        assert_eq!(page.next.as_deref(), Some("cursor/2"));
+
+        // And the walk-completes sentinel: an empty trailing cursor is `None`.
+        let mut last = Vec::new();
+        proto::put_u32(&mut last, 0);
+        proto::put_key(&mut last, "");
+        let page = decode_object_page(&last).expect("an empty page is a valid page");
+        assert!(page.rows.is_empty());
+        assert_eq!(page.next, None);
+    }
+
+    /// A count the payload cannot hold used to reach `Vec::with_capacity` as
+    /// written — up to 4 billion `ObjectRow`s reserved on the strength of four
+    /// bytes, which aborts the process instead of reporting the bad page. A
+    /// `gc`/`du` run does that read against a server it does not control.
+    #[test]
+    fn a_page_count_beyond_the_payload_is_refused_not_reserved() {
+        let mut d = Vec::new();
+        proto::put_u32(&mut d, u32::MAX);
+        proto::put_key(&mut d, ""); // one trailing cursor byte-pair and nothing else
+        let err = decode_object_page(&d).expect_err("the frame holds no such rows");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+        assert!(
+            err.to_string().contains("declares"),
+            "the refusal must name the count it rejected: {err}"
+        );
+
+        // A count one row larger than the bytes allow is equally refused, so the
+        // bound is the frame and not a magic threshold: 18 bytes per row minimum.
+        let mut one = Vec::new();
+        proto::put_u32(&mut one, 1);
+        let err = decode_object_page(&one).expect_err("no row body follows the count");
+        assert!(err.to_string().contains("1 rows"), "{err}");
     }
 }

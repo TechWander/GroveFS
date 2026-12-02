@@ -175,3 +175,41 @@ fn vectored_frame_completes_under_single_slice_writers() {
     assert_eq!((status, val), (0, 1));
     assert_eq!(data.len(), 4 + payload.len());
 }
+
+/// A key longer than the `u16` prefix can count used to WRAP it: the frame
+/// declared `len as u16` bytes and then wrote all of them, so the receiver read
+/// the remainder of the key as the following fields. That does not fail one
+/// request, it desynchronizes the pooled connection for everything after it.
+/// A release build now clamps to what the prefix can state, so the frame stays
+/// parseable and the operation fails on its (wrong) content instead. Debug
+/// builds keep the loud `debug_assert` on the caller contract, so this runs
+/// where the clamp is the behaviour under test.
+#[cfg_attr(
+    debug_assertions,
+    ignore = "debug asserts the caller contract instead; the release clamp is what is pinned"
+)]
+#[test]
+fn an_over_long_key_frames_consistently_instead_of_wrapping() {
+    let key = "k".repeat(65536); // one byte past a u16 count
+    let mut buf = Vec::new();
+    proto::put_key(&mut buf, &key);
+    proto::put_u32(&mut buf, 0xAABB_CCDD);
+
+    let declared = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+    assert_eq!(
+        declared,
+        u16::MAX as usize,
+        "the prefix states the bytes actually written"
+    );
+    assert_eq!(
+        buf.len(),
+        2 + declared + 4,
+        "no orphan bytes may sit between the key and the next field"
+    );
+
+    // And the decode proves it: the field after the key is still there.
+    let mut i = 0usize;
+    assert_eq!(proto::get_key(&buf, &mut i).unwrap().len(), declared);
+    assert_eq!(proto::read_u32(&buf, &mut i).unwrap(), 0xAABB_CCDD);
+    assert_eq!(i, buf.len());
+}

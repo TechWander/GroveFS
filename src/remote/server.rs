@@ -772,6 +772,18 @@ fn dispatch(backend: &dyn StorageBackend, op: u8, body: &[u8]) -> (i32, u64, Vec
             Ok(n) => n as usize,
             Err(_) => return (EIO, 0, Vec::new()),
         };
+        // The count is a raw u32 the peer chose, and `count * 8` is allocated
+        // eagerly below, so it has to be checked against the bytes that are
+        // actually here FIRST: each entry needs at least its 2-byte key prefix,
+        // so a larger number is a malformed frame rather than a batch, and
+        // honouring it is a one-frame way to make a data-server allocate 34 GiB
+        // and abort. Same reasoning as `proto::MAX_FRAME` (and the
+        // `(n as usize).min(LIST_LIMIT_MAX)` clamp on `OP_LIST` just below),
+        // applied inside the frame. Legitimate `du` asks are bounded by the
+        // frame it sent, so this never trims a real batch.
+        if count > (body.len() - bi) / proto::MIN_KEY_ENTRY {
+            return (EINVAL, 0, Vec::new());
+        }
         let mut data = Vec::with_capacity(count * 8);
         for _ in 0..count {
             let k = match proto::get_key(body, &mut bi) {
@@ -872,6 +884,13 @@ fn dispatch(backend: &dyn StorageBackend, op: u8, body: &[u8]) -> (i32, u64, Vec
                 Ok(n) => n as usize,
                 Err(_) => return (EIO, 0, Vec::new()),
             };
+            // See `proto::MAX_READ_REQ`: the backend reserves `len` bytes before
+            // it has seen the object, so an unbounded u32 ask is a remote
+            // allocation request. Refused rather than trimmed — a trimmed answer
+            // is a short read, and a short read is EOF to the caller.
+            if len > proto::MAX_READ_REQ {
+                return (EINVAL, 0, Vec::new());
+            }
             match backend.read(&key, offset, len) {
                 Ok(data) => {
                     let n = data.len() as u64;
@@ -1248,6 +1267,85 @@ mod tests {
         let mut nooff = Vec::new();
         proto::put_key(&mut nooff, key);
         assert_eq!(dispatch(&be, proto::OP_READ, &nooff).0, EIO);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `OP_BATCH_LEN` reserved `count * 8` bytes from a raw u32 the peer chose,
+    /// before checking that any keys were sent at all. Four bytes on the wire
+    /// therefore asked a data-server to allocate 34 GiB — which is not a slow
+    /// request but an abort of the process, taken by anything that cleared the
+    /// token gate (and with no `--token`, that is every TCP peer). The declared
+    /// count must be one the frame could physically carry.
+    #[test]
+    fn a_batch_len_count_beyond_the_frame_is_refused_not_allocated() {
+        use crate::backend::StorageBackend;
+        let (dir, be) = scratch_backend("batchlen");
+        be.create("b1").unwrap();
+        be.write("b1", 0, b"xyz").unwrap();
+
+        // Control: a real batch answers every key in order, missing ones as 0.
+        let mut ok = Vec::new();
+        proto::put_u32(&mut ok, 2);
+        proto::put_key(&mut ok, "b1");
+        proto::put_key(&mut ok, "absent");
+        let (st, total, data) = dispatch(&be, proto::OP_BATCH_LEN, &ok);
+        assert_eq!((st, total, data.len()), (0, 3, 16));
+
+        // A count with nothing behind it: refused as a framing error. (Before the
+        // gate this reached the reserve and answered EIO only after allocating.)
+        let mut bogus = Vec::new();
+        proto::put_u32(&mut bogus, u32::MAX);
+        assert_eq!(dispatch(&be, proto::OP_BATCH_LEN, &bogus).0, EINVAL);
+
+        // One entry declared, zero sent: still EINVAL rather than the EIO the
+        // per-key parse would have produced, so the guard is what answered.
+        let mut one = Vec::new();
+        proto::put_u32(&mut one, 1);
+        assert_eq!(dispatch(&be, proto::OP_BATCH_LEN, &one).0, EINVAL);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `OP_READ`'s length field was the same story on the other side of the
+    /// 256 MiB frame cap: `LocalBackend::read` builds `vec![0u8; len]` before it
+    /// looks at the file, so one frame could make the server allocate and zero up
+    /// to 4 GiB for an 8-byte object. Over `proto::MAX_READ_REQ` is refused —
+    /// deliberately not trimmed, because a short answer is end-of-file to the
+    /// caller and would report an object as ended with bytes still behind it.
+    #[test]
+    fn an_op_read_beyond_the_protocol_cap_is_refused_not_trimmed() {
+        use crate::backend::StorageBackend;
+        let (dir, be) = scratch_backend("readcap");
+        let key = "obj4";
+        be.create(key).unwrap();
+        be.write(key, 0, b"abcdefgh").unwrap();
+
+        // Every legitimate ask still lands, up to and including the cap: the
+        // chunking client never declares more than READ_CHUNK (1 MiB), and the
+        // boundary case proves the cap is inclusive. An ask shorter than the
+        // object is served short (that is what a read means); an ask longer is
+        // served to EOF.
+        for len in [4u32, 1 << 20, proto::MAX_READ_REQ as u32] {
+            let mut body = Vec::new();
+            proto::put_key(&mut body, key);
+            proto::put_u64(&mut body, 0);
+            proto::put_u32(&mut body, len);
+            let want = (len as usize).min(8);
+            let (st, n, data) = dispatch(&be, proto::OP_READ, &body);
+            assert_eq!((st, n), (0, want as u64), "an ask of {len} bytes must be served");
+            assert_eq!(data, &b"abcdefgh"[..want]);
+        }
+
+        // One byte past the cap, and the largest the field can state.
+        for len in [proto::MAX_READ_REQ as u32 + 1, u32::MAX] {
+            let mut body = Vec::new();
+            proto::put_key(&mut body, key);
+            proto::put_u64(&mut body, 0);
+            proto::put_u32(&mut body, len);
+            let (st, n, data) = dispatch(&be, proto::OP_READ, &body);
+            assert_eq!((st, n, data.len()), (EINVAL, 0, 0), "{len} bytes is refused");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

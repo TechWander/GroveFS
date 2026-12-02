@@ -4201,6 +4201,9 @@ Fixed-length header + variable-length body, all big-endian; **one connection, on
 | --- | --- |
 | MAGIC | `0x5948_4653` = ASCII **"YHFS"** |
 | MAX_FRAME | `1<<28` = **256 MiB** — over the limit disconnects directly, no splitting |
+| MAX_READ_REQ | `8<<20` = **8 MiB** — what one `OP_READ` frame may declare. Over it answers `EINVAL` and is NOT clamped (a clamped answer is short, and a short read means EOF, which would report an object with bytes still behind it as ended); the client's chunked path asks for 1 MiB per slice and never reaches the line |
+| in-frame counts | Frames with a count prefix (`OP_BATCH_LEN`'s count, `OP_LIST`'s row count, `M_TREE_DUMP`'s node count) are first checked against what the frame could physically hold; if it can't, that is a framing error (`EINVAL` / an error), not a `with_capacity` driven by a raw `u32` — four wire bytes would otherwise abort a process on the allocation |
+| key prefix | `u16` length. A key over `u16::MAX` is **clamped to what the prefix can state** in a release build (the frame stays parseable, the op fails on the wrong key) and hits the `debug_assert` in a debug build — a wrapped prefix declares fewer bytes than are written, so the tail of the key is read as the following fields and the whole pooled connection desynchronizes |
 | Data-plane opcodes | `OP_CREATE=1` … `OP_FENCE=10` (create/read/write/len/truncate/remove/import_at/statvfs/open/fence) |
 | Metadata-plane opcodes | `M_OPEN=16` … `M_READDIRP=37` (open/ping/lookup/getattr/…/readdirp paging) |
 | Write-intent prefix | The five frames `OP_WRITE/TRUNCATE/REMOVE/IMPORT_AT/FENCE` carry a `[u64 epoch]` prefix in the body, for `--witness`/standby-node gating of stale-node replays (§5.5) |

@@ -366,32 +366,57 @@ fn gather_via_meta(
         )));
     }
 
-    // Decode: [count: u32][id(8B) pid(8B) name(key) is_dir(1B) data_ref(key)]*
+    decode_tree_dump(&data)
+}
+
+/// One `M_TREE_DUMP` payload -> the flat node list. Layout:
+/// `[count: u32][id(8B) pid(8B) name(key) is_dir(1B) data_ref(key)]*`.
+///
+/// Split out of [`gather_via_meta`] so the framing rules are testable with no
+/// meta-server on the other end of a socket: this is the only place that turns a
+/// peer-chosen node count into a reservation and a set of slice indexes.
+fn decode_tree_dump(data: &[u8]) -> io::Result<Vec<FlatNode>> {
+    use crate::remote::proto;
+
     let mut i = 0usize;
-    let count = proto::read_u32(&data, &mut i)
+    let count = proto::read_u32(data, &mut i)
         .map_err(|_| io::Error::other("tree_dump: short header"))? as usize;
+    // A row costs at least 8 + 8 + 1 + two empty `put_key` prefixes = 21 bytes, so
+    // a count the payload cannot hold is a framing error. Checked before the
+    // reserve (a raw u32 would have this ask for billions of nodes) and before the
+    // walk, whose slices are bounds-checked below precisely so that this verdict
+    // stays an `Err` — an older meta-server whose `M_TREE_DUMP` layout differs
+    // truncates the tail, and slicing it unchecked panicked the command.
+    const MIN_ROW: usize = 8 + 8 + 1 + 2 * proto::MIN_KEY_ENTRY;
+    if count > (data.len() - i) / MIN_ROW {
+        return Err(io::Error::other(format!(
+            "tree_dump: declares {count} nodes in {} payload bytes",
+            data.len() - i
+        )));
+    }
+    // One 8-byte big-endian field, reported as a short frame rather than
+    // indexing past the end. A fn and not a closure: the walk also passes
+    // `&mut i` to `proto::get_key`, so nothing may hold `i` borrowed here.
+    fn field8(body: &[u8], i: &mut usize, what: &'static str) -> io::Result<[u8; 8]> {
+        let b: [u8; 8] = body
+            .get(*i..*i + 8)
+            .ok_or_else(|| io::Error::other(format!("tree_dump: short {what}")))?
+            .try_into()
+            .map_err(|_| io::Error::other(format!("tree_dump: {what}")))?;
+        *i += 8;
+        Ok(b)
+    }
     let mut nodes = Vec::with_capacity(count);
     for _ in 0..count {
-        let id = i64::from_be_bytes(
-            data[i..i + 8]
-                .try_into()
-                .map_err(|_| io::Error::other("tree_dump: id"))?,
-        );
-        i += 8;
-        let parent_id = i64::from_be_bytes(
-            data[i..i + 8]
-                .try_into()
-                .map_err(|_| io::Error::other("tree_dump: pid"))?,
-        );
-        i += 8;
-        let name =
-            proto::get_key(&data, &mut i).map_err(|_| io::Error::other("tree_dump: name"))?;
+        let id = i64::from_be_bytes(field8(data, &mut i, "id")?);
+        let parent_id = i64::from_be_bytes(field8(data, &mut i, "pid")?);
+        let name = proto::get_key(data, &mut i).map_err(|_| io::Error::other("tree_dump: name"))?;
         let is_dir = *data
             .get(i)
             .ok_or_else(|| io::Error::other("tree_dump: dir flag"))?
             != 0;
         i += 1;
-        let dr = proto::get_key(&data, &mut i).map_err(|_| io::Error::other("tree_dump: ref"))?;
+        let dr = proto::get_key(data, &mut i).map_err(|_| io::Error::other("tree_dump: ref"))?;
         nodes.push(FlatNode {
             id,
             parent_id,
@@ -889,6 +914,7 @@ fn human(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remote::proto;
 
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
@@ -1057,5 +1083,57 @@ mod tests {
                 e.kind()
             );
         }
+    }
+
+    /// Packs one node exactly as the meta-server's `put_node` does.
+    fn pack_node(d: &mut Vec<u8>, id: i64, pid: i64, name: &str, is_dir: bool, dr: &str) {
+        d.extend_from_slice(&id.to_be_bytes());
+        d.extend_from_slice(&pid.to_be_bytes());
+        proto::put_key(d, name);
+        d.push(u8::from(is_dir));
+        proto::put_key(d, dr);
+    }
+
+    #[test]
+    fn a_tree_dump_decodes_what_the_server_packs() {
+        let mut d = Vec::new();
+        proto::put_u32(&mut d, 2);
+        pack_node(&mut d, 1, 0, "/", true, "");
+        pack_node(&mut d, 2, 1, "a.txt", false, "uuid-1");
+        let nodes = decode_tree_dump(&d).expect("a consistent dump must decode");
+        assert_eq!(nodes.len(), 2);
+        assert!(nodes[0].is_dir && nodes[0].data_ref.is_none());
+        assert_eq!((nodes[1].id, nodes[1].parent_id), (2, 1));
+        assert_eq!(nodes[1].data_ref.as_deref(), Some("uuid-1"));
+    }
+
+    /// The declared count said two nodes and the frame carried one and a half —
+    /// the shape a meta-server of another generation gives when its
+    /// `M_TREE_DUMP` layout differs, or a tail is simply lost. The walk indexed
+    /// `data[i..i + 8]` there, so the process died on a bounds panic and the
+    /// `map_err` written right next to it could never have run: the slice is
+    /// evaluated before the conversion it guards.
+    #[test]
+    fn a_tree_dump_cut_mid_node_reports_instead_of_panicking() {
+        let mut d = Vec::new();
+        proto::put_u32(&mut d, 2);
+        // A first node wide enough that the byte-count gate cannot be what
+        // caught the truncation below.
+        pack_node(&mut d, 1, 0, &"n".repeat(30), true, &"r".repeat(20));
+        // A second node whose id is present and whose parent is not.
+        d.extend_from_slice(&2i64.to_be_bytes());
+        let err = decode_tree_dump(&d).err().expect("the frame has no parent field");
+        assert!(err.to_string().contains("pid"), "{err}");
+    }
+
+    /// A count the payload cannot hold reserved `count` `FlatNode`s (21 bytes
+    /// each, up to 90 GiB for a u32) before reading a single field.
+    #[test]
+    fn a_tree_dump_count_beyond_the_payload_is_refused() {
+        let mut d = Vec::new();
+        proto::put_u32(&mut d, u32::MAX);
+        proto::put_key(&mut d, "");
+        let err = decode_tree_dump(&d).err().expect("no such tree");
+        assert!(err.to_string().contains("declares"), "{err}");
     }
 }

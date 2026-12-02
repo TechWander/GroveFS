@@ -3988,7 +3988,10 @@ request  : [u32 MAGIC][u8 OP][u32 body_len][body]
 response : [u32 MAGIC][i32 STATUS][u64 VAL][u32 data_len][data]
 MAGIC = 0x5948_4653 ("YHFS")；STATUS=0 成功，否则携带 raw errno；body/data 为大端编码字段串
 <span class="cmt"># 防御上限</span>
-MAX_FRAME = 1&lt;&lt;28 (256 MiB)：声明超此值的帧直接拒收而非先分配后读，封死内存耗尽 DoS</code></pre>
+MAX_FRAME = 1&lt;&lt;28 (256 MiB)：声明超此值的帧直接拒收而非先分配后读，封死内存耗尽 DoS
+MAX_READ_REQ = 8&lt;&lt;20 (8 MiB)：<code>OP_READ</code> 一帧能声明的读取上限，超限回 <code>EINVAL</code> 而<b>不夹取</b>——夹短即“读到 EOF”，会把后面还有字节的对象报成已结束；客户端每片只请 1 MiB
+帧内条数（<code>OP_BATCH_LEN</code> 的 count、<code>OP_LIST</code> 回包的行数、<code>M_TREE_DUMP</code> 的节点数）先按「这一帧物理上装得下这么多条吗」验，装不下就是帧错误，<b>不照 <code>u32</code> 声明去 <code>with_capacity</code></b>（四条字节即可让进程因分配失败而 abort）
+key 前缀 <code>u16</code>：超 <code>u16::MAX</code> 的键在 release 构建夹到前缀能声明的字节数（帧仍可解析，该 op 按错键失败），debug 构建由 <code>debug_assert</code> 拦住——回绕会少声明字节数，把键尾读成后续字段，整条池化连接从此错位</code></pre>
     <table>
       <tr><th>面</th><th>操作码（均定义于代码，值为 u8）</th></tr>
       <tr><td><b>数据面</b>（<code>proto.rs</code>，客户端↔data-server）</td><td><code>OP_CREATE=1 OP_READ=2 OP_WRITE=3 OP_LEN=4 OP_FSYNC=5 OP_TRUNC=6 OP_REMOVE=7 OP_STATFS=8 OP_OPEN=9 OP_FENCE=10</code>；<code>OP_OPEN</code> 是 TCP accept 后强制首帧（body 递 token，可选再递 <code>&lt;id&gt;:&lt;secret&gt;</code>；拒时把拒因原文放进响应 payload 回客户端）；<code>OP_FENCE</code> 为 HA 仲裁 claim（递 epoch、回折入前的 prev）；<b>写意图五帧</b>（create/write/trunc/remove/fsync，<code>is_data_write</code>）body 带头部 <code>[u64 epoch]</code> 前缀供 witness 门控，读与握手帧不带</td></tr>
