@@ -1325,24 +1325,33 @@ impl TreedbStore {
     /// grovefs 的一个 `unlink` covers 文件与目录，引擎里是 `Unlink`/`Rmdir` 两条
     /// op 且各自有 EISDIR/ENOTDIR 守卫。先按文件试，撞 EISDIR 再按目录试：
     /// 常见路径一次往返，代价是「删目录」两次往返。
+    ///
+    /// 分流必须读**应答里的** `Reply::Err`，不能读 `xcall` 的 `Err`：引擎答的
+    /// POSIX errno 是一条成功的传输（`Ok(Reply::Err{..})`），只有传输/协议故障
+    /// 才是 `Err`，而那种 `Fail` 的 `code` 恒为 `None`（见 [`Fail`] 的文档）。
+    /// 写错一层的代价是整条 `Rmdir` 分支永不触发 —— `want_freed` 会把那枚
+    /// EISDIR 压成 [`MetaError::TypeMismatch`]，挂载口再把它答成 `ENOTDIR`，
+    /// 于是 treedb 档的每一次 `rmdir` 都删不掉任何东西。
+    /// （`create_view` 里对 EEXIST 的分流就是这个形状。）
     fn unlink_any(&self, parent: i64, name: &str) -> Result<Option<String>, Fail> {
         self.gate_write()?;
         let v = self.vid();
         let n = name.as_bytes().to_vec();
-        match self.xcall(&Op::Unlink {
+        let op = Op::Unlink {
             view: v,
             parent: parent as u64,
             name: n.clone(),
-        }) {
-            Ok(r) => Self::want_freed(r),
-            Err(f) if f.code == Some(errno::EISDIR) => {
-                Self::want_freed(self.xcall(&Op::Rmdir {
-                    view: v,
-                    parent: parent as u64,
-                    name: n,
-                })?)
-            }
-            Err(f) => Err(f),
+        };
+        match self.xcall(&op)? {
+            Reply::Err {
+                code: errno::EISDIR,
+                ..
+            } => Self::want_freed(self.xcall(&Op::Rmdir {
+                view: v,
+                parent: parent as u64,
+                name: n,
+            })?),
+            other => Self::want_freed(other),
         }
     }
 
