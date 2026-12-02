@@ -60,6 +60,14 @@ const CACHE_TTL: Duration = Duration::from_secs(2);
 /// churning namespace would otherwise keep every distinct path forever. These
 /// caps bound that growth; eviction prefers the stalest entries so the working
 /// set is retained.
+///
+/// The third inode-keyed cache, `State::disp_of` (real inode -> display path),
+/// is bounded structurally instead: it only records paths a rule dictionary is
+/// actually consulted under (see [`LayoutMeta::worth_pinning`]), so its size
+/// tracks the rule set rather than the size of the relocated subtree. Neither
+/// a TTL nor eviction suits it — an entry cannot be re-derived from the inode
+/// alone, so an expired one would fall back to the source path and consult the
+/// wrong dictionary.
 const RESOLVE_CAP: usize = 65_536;
 const SRC_PATH_CAP: usize = 65_536;
 /// How many materialized directory listings a lens keeps. The kernel asks for
@@ -499,7 +507,10 @@ struct State {
     /// real inode -> its SOURCE path (walk of the raw tree).
     src_path: HashMap<i64, (Instant, String)>,
     /// real inode -> display path, only for inodes the lens relocated (so a
-    /// nested rule under the relocated dir keys on the display prefix).
+    /// nested rule under the relocated dir keys on the display prefix). Held
+    /// only for paths [`LayoutMeta::worth_pinning`] says a dictionary is
+    /// consulted under, so its size tracks the RULE SET, not the size of the
+    /// relocated subtree (see there for why pinning every inode was wrong).
     disp_of: HashMap<i64, String>,
     /// relocated display leaves: real inode -> NodeInfo with lens name/parent.
     overrides: HashMap<i64, NodeInfo>,
@@ -785,6 +796,34 @@ impl LayoutMeta {
         out
     }
 
+    /// Is a rule dictionary ever consulted under this inode's DISPLAY path?
+    ///
+    /// `disp_of` exists for one reason: so `readdir` / `lookup` / `unlink` of an
+    /// inode inside a relocated subtree ask `trie` / `vdirs` under the display
+    /// prefix instead of the source one. Both dictionaries are keyed only by
+    /// paths the rule set itself named — every strict prefix of a destination
+    /// lands in `vdirs`, a destination's parent in `trie`, and a destination
+    /// that hosts nested rules becomes a key in its own turn — so the key set
+    /// is prefix-closed: if no key sits at or under a display path, none can
+    /// appear under any descendant of it either.
+    ///
+    /// Pinning anyway is what made the map track the SIZE OF THE SUBTREE: one
+    /// entry for every inode a `find` passed through, never dropped again (no
+    /// TTL read-check, no [`bound_map`] ceiling, and the entry survives the
+    /// inode itself). One walk of 300 relocated leaves measured 301 entries.
+    ///
+    /// `src` covers the one case the display path cannot: a rule that renders
+    /// something INTO this inode's source path. Dropping the entry there would
+    /// let [`LayoutMeta::disp_path_of`] fall back to the source path, and the
+    /// fallback would then hit a dictionary the pinned path deliberately missed
+    /// — a listing change, not just a cache miss.
+    fn worth_pinning(&self, dp: &str, src: &str) -> bool {
+        self.trie.contains_key(dp)
+            || self.vdirs.contains_key(dp)
+            || self.trie.contains_key(src)
+            || self.vdirs.contains_key(src)
+    }
+
     /// Node for a relocated display leaf: the raw source node rendered with
     /// the LENS name/parent (a local copy, so readdir lists it under the
     /// display name). `map` leaves additionally register a persistent getattr
@@ -806,7 +845,9 @@ impl LayoutMeta {
             let dp = jjoin(parent_disp, name);
             let mut st = self.st.lock();
             st.overrides.insert(ino, n.clone());
-            st.disp_of.insert(ino, dp);
+            if self.worth_pinning(&dp, src_path) {
+                st.disp_of.insert(ino, dp);
+            }
         }
         Some(n)
     }
@@ -1016,13 +1057,17 @@ impl MetaProvider for LayoutMeta {
             return None;
         }
         let mut n = self.inner.lookup(parent, name)?;
+        // Under a relocated prefix, register the display path too so nested
+        // rules key correctly beneath a moved directory — but only where a
+        // dictionary is actually consulted under it.
+        let pin = (dp != sp)
+            .then(|| jjoin(&dp, name))
+            .filter(|d| self.worth_pinning(d, &child_src));
         {
             let mut st = self.st.lock();
             st.src_path.insert(n.id, (Instant::now(), child_src));
-            // Under a relocated prefix, register the display path too so
-            // nested rules key correctly beneath a moved directory.
-            if dp != sp {
-                st.disp_of.insert(n.id, jjoin(&dp, name));
+            if let Some(d) = pin {
+                st.disp_of.insert(n.id, d);
             }
         }
         // Apply a lens override if this inode was already relocated into view.
@@ -1138,14 +1183,17 @@ impl MetaProvider for LayoutMeta {
             {
                 continue;
             }
+            // A relocated subtree's children carry the lens name only through
+            // the display map; keep NodeInfo itself raw. Pin the path only
+            // where a dictionary is consulted under it.
+            let pin = (dp != sp)
+                .then(|| jjoin(&dp, &n.name))
+                .filter(|d| self.worth_pinning(d, &child_src));
             {
                 let mut st = self.st.lock();
                 st.src_path.insert(n.id, (Instant::now(), child_src));
-                if dp != sp {
-                    let disp = jjoin(&dp, &n.name);
-                    st.disp_of.insert(n.id, disp.clone());
-                    // A relocated subtree's children carry the lens name only
-                    // through the display map; keep NodeInfo itself raw.
+                if let Some(d) = pin {
+                    st.disp_of.insert(n.id, d);
                 }
             }
             if let Some(o) = self.st.lock().overrides.get(&n.id).cloned() {
@@ -1528,5 +1576,102 @@ mod tests {
         assert_eq!(m.len(), 2);
         assert!(m.contains_key("newest") && m.contains_key("newer"));
         assert!(!m.contains_key("oldest") && !m.contains_key("middle"));
+    }
+
+    /// One walk of a relocated subtree must not leave a display-path entry
+    /// behind for every inode it passed through: `disp_of` is keyed by inode,
+    /// has neither a TTL read-check nor a cap, and is re-derived by the next
+    /// listing rebuild anyway.
+    #[test]
+    fn relocated_walk_does_not_record_every_inode() {
+        use crate::meta::MetaEngine;
+        let dir = tempfile::tempdir().unwrap();
+        let eng = Arc::new(MetaEngine::open(&dir.path().join("v.db")).unwrap());
+        let src = eng
+            .create_node(ROOT_INO, "src", true, None, 0o0755, 0, 0)
+            .unwrap();
+        let a = eng
+            .create_node(src, "a", true, None, 0o0755, 0, 0)
+            .unwrap();
+        for i in 0..300 {
+            eng.create_node(
+                a,
+                &format!("f{i:03}"),
+                false,
+                Some(&format!("k{i:03}")),
+                0o0644,
+                0,
+                0,
+            )
+            .unwrap();
+        }
+        let lens = LayoutMeta::new(eng.clone(), LayoutRules::parse("map /src/a /dst/a").unwrap());
+        // Walk it the way a `find` does: down through the scaffolding, list the
+        // relocated dir, then resolve each leaf by name.
+        let dst = lens.lookup(ROOT_INO, "dst").unwrap();
+        let aa = lens.lookup(dst.id, "a").unwrap();
+        let kids = lens.readdir(aa.id);
+        let want: Vec<String> = (0..300).map(|i| format!("f{i:03}")).collect();
+        let got: Vec<String> = {
+            let mut v = kids.iter().map(|k| k.name.clone()).collect::<Vec<_>>();
+            v.sort();
+            v
+        };
+        assert_eq!(got, want);
+        for k in &kids {
+            assert!(lens.lookup(aa.id, &k.name).is_some());
+        }
+        let n = lens.st.lock().disp_of.len();
+        assert!(
+            n <= 4,
+            "走过 300 个被搬迁的 inode 后就永久留下 {n} 条显示路径记录"
+        );
+    }
+
+    /// The other half of [`LayoutMeta::worth_pinning`]: a display path that a
+    /// rule DOES key on must stay pinned, or the nested rule stops rendering.
+    /// `map /src/b /dst/a/deep/b` puts `deep` in `vdirs["/dst/a"]`, so the
+    /// relocated dir `/dst/a` is exactly the path the next level is consulted
+    /// under — and the leaf's own children must still resolve through it.
+    #[test]
+    fn nested_rule_under_a_relocated_dir_still_renders() {
+        use crate::meta::MetaEngine;
+        let dir = tempfile::tempdir().unwrap();
+        let eng = Arc::new(MetaEngine::open(&dir.path().join("v.db")).unwrap());
+        let src = eng
+            .create_node(ROOT_INO, "src", true, None, 0o0755, 0, 0)
+            .unwrap();
+        for name in ["a", "b"] {
+            eng.create_node(src, name, true, None, 0o0755, 0, 0)
+                .unwrap();
+        }
+        let a = eng.lookup(src, "a").unwrap().id;
+        for i in 0..50 {
+            eng.create_node(
+                a,
+                &format!("f{i:02}"),
+                false,
+                Some(&format!("k{i:02}")),
+                0o0644,
+                0,
+                0,
+            )
+            .unwrap();
+        }
+        let rules = LayoutRules::parse("map /src/a /dst/a\nmap /src/b /dst/a/deep/b\n").unwrap();
+        let lens = LayoutMeta::new(eng.clone(), rules);
+        let dst = lens.lookup(ROOT_INO, "dst").unwrap();
+        let aa = lens.lookup(dst.id, "a").unwrap();
+        let kids = lens.readdir(aa.id);
+        let got: Vec<String> = kids.iter().map(|k| k.name.clone()).collect();
+        assert!(
+            got.contains(&"deep".to_string()),
+            "搬迁目录下的嵌套规则不再渲染：{got:?}"
+        );
+        assert_eq!(got.iter().filter(|n| n.starts_with('f')).count(), 50);
+        // The pinned set is the rule-set anchors, not the 50 leaves.
+        let n = lens.st.lock().disp_of.len();
+        assert!(n <= 4, "嵌套规则要的那条被钉住即可，其余 {n} 条是子树规模");
+        assert!(lens.st.lock().disp_of.values().any(|v| v == "/dst/a"));
     }
 }
