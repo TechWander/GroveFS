@@ -853,6 +853,60 @@ pub fn copy_tree(base: &str, dest: &str, addr: &str) -> io::Result<crate::meta::
     Ok(st)
 }
 
+/// 逐页走完一个目录，游标只按引擎给的 `next` 前进。
+///
+/// 两条不能含混的语义，都是 `page()` 会**丢行**带出来的（`nlink == 0` 那一档，
+/// 见 [`TreedbStore::page`] 的注释）：
+///
+/// 1. **空页不等于到底。** 旧实现以「这页交回来 0 条」收尾，于是一整页刚好全被
+///    丢光时，后面几千个名字会静悄悄地不见——`readdir` 少条目是没有任何报错机会
+///    的那种错。现在收尾只认引擎的 `end`。
+/// 2. **游标不能按交付数反推。** 旧实现 `off += got.len()`，丢一行就少进一格，
+///    下一轮把已经消费过的行重读一遍（顶层表现为目录里出现重名）。`next` 是引擎
+///    按**原始行**算的（treedb `apply.rs`：`next = off + inos.len()`，过滤在客户端
+///    这一侧），所以它是唯一正确的推进量。
+///
+/// 代价如实说：`readdir_page` 的入参 `offset` 来自内核，内核数的是**交付**条数。
+/// 丢过行之后拿它当原始游标会偏早几格，于是恢复扫描可能重发已有条目——POSIX 允许
+/// readdir 重复，不允许整个漏掉，所以偏早是对的一侧。
+///
+/// 抽成自由函数而不是方法，只为了让这两条纪律能在没有真引擎的主机上被断言：
+/// 正常 API 造不出「dentry 比 inode 新」那一档，而它恰恰是这套换算唯一会走到的
+/// 分支。真引擎那一腿由 `tests/import_treedb.rs`（需要活的 `treedb-server`，无则
+/// 自跳过）覆盖无丢行的常规形状。
+fn walk_pages<F>(
+    mut off: u64,
+    want: usize,
+    page_max: u32,
+    mut fetch: F,
+) -> Result<Vec<NodeInfo>, Fail>
+where
+    F: FnMut(u64, u32) -> Result<(Vec<NodeInfo>, u64, bool), Fail>,
+{
+    let mut out = Vec::new();
+    loop {
+        let room = want.saturating_sub(out.len());
+        if room == 0 {
+            return Ok(out);
+        }
+        // 每轮仍按 `PAGE` 行去问：`room` 只用来不把要的条目多取回来。
+        let lim = room.min(page_max as usize) as u32;
+        let (got, next, end) = fetch(off, lim)?;
+        out.extend(got);
+        if end || out.len() >= want {
+            return Ok(out);
+        }
+        if next <= off {
+            // 没到底却又不肯前进：协议违约。报错（调用方记一条日志）比原地
+            // 打转或默默截断都好——后两者会把一次卡死藏成一句「目录就这么大」。
+            return Err(Fail::db(format!(
+                "treedb ReadDirPlus: page cursor did not advance at row {off}"
+            )));
+        }
+        off = next;
+    }
+}
+
 impl TreedbStore {
     /// 连接 + 把 view 对上号。`readonly` 档绝不在远端建树：只查，查不到就失败
     /// （standby 不该有创建权）。
@@ -1081,21 +1135,33 @@ impl TreedbStore {
     /// 要补的唯一例外是符号链接：`NodeAttr` 为了不让每条重付 ino/kind/name 三份
     /// 字节，索性不带 `link`（treedb 仓 `DESIGN.md` §4.2），所以这一页里的 symlink
     /// 还得各取一次属性。数据目录里 symlink 罕见，这个补丁通常整页为空。
-    fn page(&self, parent: i64, offset: u64, limit: u32) -> Result<Vec<NodeInfo>, Fail> {
+    ///
+    /// 取**原始游标** `offset` 处起的 `limit` 行，并附上引擎给的下一页游标。
+    ///
+    /// 返回的是 `(可交付条目, 引擎的 next, 引擎的 end)`：`next`/`end` 必须原样
+    /// 交给调用方，因为这一层会丢行（下面 `nlink == 0` 那一档），「交付了几条」
+    /// 与「消费了几行」不是一回事。游标的换算纪律在 [`walk_pages`] 里。
+    fn page(
+        &self,
+        parent: i64,
+        offset: u64,
+        limit: u32,
+    ) -> Result<(Vec<NodeInfo>, u64, bool), Fail> {
         let op = Op::ReadDirPlus {
             view: self.vid(),
             parent: parent as u64,
             offset,
             limit,
         };
-        let (inos, kinds, names, attrs) = match Self::val(self.xcall(&op)?)? {
+        let (inos, kinds, names, attrs, next, end) = match Self::val(self.xcall(&op)?)? {
             Reply::DirentsPlus {
                 inos,
                 kinds,
                 names,
                 attrs,
-                ..
-            } => (inos, kinds, names, attrs),
+                next,
+                end,
+            } => (inos, kinds, names, attrs, next, end),
             other => return Err(Fail::db(unexpected("treedb ReadDirPlus", &other))),
         };
         // 四条数组同长是引擎侧的承诺（少一项就是整页错位，那比一个零属性糟得多），
@@ -1159,7 +1225,16 @@ impl TreedbStore {
                 }
             }
         }
-        Ok(out)
+        Ok((out, next, end))
+    }
+
+    /// 从原始游标 `off` 起连取若干页，直到凑满 `want` 条**可交付**条目或引擎说到底。
+    ///
+    /// 这一层存在的理由全在 `page()` 会丢行：一整页都被丢光时，「这页没货」不等于
+    /// 「目录到底」，按交付条数反推游标又会把同一批行重读一遍。两条都通到
+    /// [`walk_pages`]，那里有可跑的断言。
+    fn pages_run(&self, parent: i64, off: u64, want: usize) -> Result<Vec<NodeInfo>, Fail> {
+        walk_pages(off, want, PAGE, |o, lim| self.page(parent, o, lim))
     }
 
     /// 一批 ino 的属性，按 [`ATTR_BATCH`] 分块走 pipeline。
@@ -1189,20 +1264,9 @@ impl TreedbStore {
     }
 
     fn page_all(&self, parent: i64) -> Result<Vec<NodeInfo>, Fail> {
-        let mut acc = Vec::new();
-        let mut off = 0u64;
-        loop {
-            let got = self.page(parent, off, PAGE)?;
-            if got.is_empty() {
-                break;
-            }
-            off += got.len() as u64;
-            acc.extend(got);
-            if off > u32::MAX as u64 {
-                break; // 防御：没人该把单目录推到 40 亿条
-            }
-        }
-        Ok(acc)
+        // usize::MAX = 「要多少有多少」：`walk_pages` 每轮只按 `PAGE` 行去问引擎，
+        // 什么时候停由引擎的 `end` 说，不由这里的预算说。
+        self.pages_run(parent, 0, usize::MAX)
     }
 
     /// 建一条 inode。`Reply::Node` 已带全属性，所以 `*_with_attr` 不必二次读。
@@ -1348,7 +1412,7 @@ impl MetaProvider for TreedbStore {
             return Vec::new();
         }
         let lim = limit.min(u32::MAX as usize) as u32;
-        match self.page(parent, offset as u64, lim) {
+        match self.pages_run(parent, offset as u64, lim as usize) {
             Ok(v) => v,
             Err(f) => {
                 log_list_failure("readdir_page", parent, &f);
@@ -2171,5 +2235,116 @@ mod registry_tests {
         let err = find_tree_home(&addrs, "anything").unwrap_err();
         assert!(err.contains("not on any reachable"), "{err}");
         assert!(err.contains("could not be read"), "{err}");
+    }
+}
+
+/// [`walk_pages`] 的游标纪律。这里不需要真引擎：丢行这件事止于「引擎答了
+/// 一行零属性」，而 `page()` 把它过滤成什么形状、引擎给的 `next` 怎么用，都是
+/// 本层的算术。真引擎那一腿（无丢行的常规形状）在 `tests/import_treedb.rs`。
+#[cfg(test)]
+mod readdir_cursor_tests {
+    use super::{walk_pages, NodeInfo, NodeKind};
+
+    fn ni(id: i64) -> NodeInfo {
+        NodeInfo {
+            id,
+            parent_id: 1,
+            name: format!("n{id}"),
+            kind: NodeKind::Regular,
+            data_ref: None,
+            link_target: None,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            mtime: 0,
+            atime: 0,
+            ctime: 0,
+            nlink: 1,
+            size: 0,
+        }
+    }
+
+    /// 走通就交条目。不走 `.expect()`：`Fail` 没有 `Debug`，报错只能取它的
+    /// `msg` 字段（那也正是运维要看的那串字）。
+    fn ok(r: Result<Vec<NodeInfo>, super::Fail>) -> Vec<NodeInfo> {
+        match r {
+            Ok(v) => v,
+            Err(f) => panic!("the walk must not fail: {}", f.msg),
+        }
+    }
+
+    /// 一整页都被丢光不等于目录到底：旧实现拿 `got.is_empty()` 收尾，于是这一页
+    /// 之后的名字一个都不剩——而且 `readdir` 少条目连一次报错的机会都没有。
+    #[test]
+    fn a_page_whose_rows_all_vanish_does_not_end_the_listing() {
+        let mut seen = Vec::new();
+        let mut pages = vec![(vec![], 1000u64, false), (vec![ni(7), ni(8)], 1002, true)].into_iter();
+        let got = ok(walk_pages(0, usize::MAX, 1000, |off, lim| {
+            seen.push((off, lim));
+            let (v, next, end) = pages.next().expect("the walk outran the scripted pages");
+            Ok((v, next, end))
+        }));
+        assert_eq!(
+            got.iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec![7, 8],
+            "空页后面的条目必须照样交回来"
+        );
+        // 第二次从引擎给的 1000 起，而不是从 0 重扫。
+        assert_eq!(seen, vec![(0, 1000), (1000, 1000)]);
+    }
+
+    /// 每页 3 行、交回 2 条（丢 1 行）。游标必须落在 0/3/6/9：旧算法
+    /// `off += got.len()` 会得到 0/2/4/6，后两页把已经消费过的行重读一遍，
+    /// 顶层就是目录里出现重名。
+    #[test]
+    fn the_cursor_advances_by_rows_consumed_not_entries_delivered() {
+        let mut left = 4u64;
+        let mut seen = Vec::new();
+        let got = ok(walk_pages(0, usize::MAX, 3, |off, lim| {
+            assert_eq!(lim, 3, "预算宽松时按整页去问");
+            seen.push(off);
+            if left == 0 {
+                return Ok((vec![], off, true));
+            }
+            left -= 1;
+            let a = off as i64;
+            // 交回本页的第 1、3 行，丢掉中间那条（`nlink == 0` 那一档）。
+            Ok((vec![ni(a), ni(a + 2)], off + 3, left == 0))
+        }));
+        assert_eq!(seen, vec![0, 3, 6, 9], "游标只能按引擎消费的行数前进");
+        assert_eq!(got.len(), 8, "4 页 × 每页交回 2 条");
+        let ids: Vec<i64> = got.iter().map(|n| n.id).collect();
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), ids.len(), "条目不能重复: {ids:?}");
+    }
+
+    /// 没到底却又不肯前进的游标是协议违约：报错（调用方记一条日志）比原地
+    /// 打转或默默截断都好。
+    #[test]
+    fn a_cursor_that_refuses_to_advance_is_an_error_not_a_hang() {
+        let r = walk_pages(0, usize::MAX, 1000, |off, _lim| {
+            Ok((vec![ni(off as i64)], off, false))
+        });
+        let msg = match r {
+            Ok(v) => panic!("游标不前进却成功了: {} 条", v.len()),
+            Err(f) => f.msg,
+        };
+        assert!(msg.contains("did not advance"), "{msg}");
+    }
+
+    /// `want` 是硬预算：既不超额取回（fs_impl 靠「短页 = 到底」判目录穷尽，多
+    /// 交一条就会让下一轮从一个错位的游标重新开始），也不超额预分配。
+    #[test]
+    fn the_budget_caps_both_the_fetch_size_and_the_walk() {
+        let mut seen = Vec::new();
+        let got = ok(walk_pages(0, 5, 1000, |off, lim| {
+            seen.push((off, lim));
+            let v: Vec<NodeInfo> = (0..lim as i64).map(|k| ni(off as i64 + k)).collect();
+            Ok((v, off + lim as u64, false))
+        }));
+        assert_eq!(got.len(), 5);
+        assert_eq!(seen, vec![(0, 5)], "一页就够预算时不该多跑一趟 RPC");
     }
 }
