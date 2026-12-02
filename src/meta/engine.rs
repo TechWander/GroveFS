@@ -2309,6 +2309,9 @@ impl MetaEngine {
         let t = now();
         // Ledger-ordered write: see [`with_ledger_serial`] (one process-wide
         // lock order for everything that can book the shared refs ledger).
+        // `db.sqlite_write_txn` spans that wait plus the tx and its commit, the
+        // same scope `db.pg_write_txn` has on the PG side.
+        let _w = stats::start(stats::Stage::SqliteWriteTxn);
         with_ledger_serial(|| {
             let mut conn = self.conn.lock();
             // Atomic, exactly like rename/unlink/lock_op: one IMMEDIATE tx wraps the
@@ -2348,6 +2351,7 @@ impl MetaEngine {
         let _t = stats::start(stats::Stage::MetaCreate);
         self.drop_cursors();
         let t = now();
+        let _w = stats::start(stats::Stage::SqliteWriteTxn);
         let ids = with_ledger_serial(|| -> Result<Vec<Result<i64, MetaError>>, MetaError> {
             let mut conn = self.conn.lock();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2394,6 +2398,7 @@ impl MetaEngine {
     ) -> Result<i64, MetaError> {
         let _t = stats::start(stats::Stage::MetaCreate);
         self.drop_cursors();
+        let _w = stats::start(stats::Stage::SqliteWriteTxn);
         with_ledger_serial(|| {
             let mut conn = self.conn.lock();
             // One IMMEDIATE tx over read-source + INSERT (+ ledger bookkeeping):
@@ -2468,6 +2473,7 @@ impl MetaEngine {
         let _t = stats::start(stats::Stage::MetaRename);
         self.drop_cursors();
         let t = now();
+        let _w = stats::start(stats::Stage::SqliteWriteTxn);
         with_ledger_serial(|| {
             let mut conn = self.conn.lock();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2603,6 +2609,7 @@ impl MetaEngine {
         self.drop_cursors();
         // Ledger-ordered write (see [`with_ledger_serial`]): the holder count and
         // the node rows it describes leave in one IMMEDIATE commit.
+        let _w = stats::start(stats::Stage::SqliteWriteTxn);
         with_ledger_serial(|| {
             let mut conn = self.conn.lock();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2627,6 +2634,7 @@ impl MetaEngine {
     ) -> Vec<Result<Option<String>, MetaError>> {
         let _t = stats::start(stats::Stage::MetaUnlink);
         self.drop_cursors();
+        let _w = stats::start(stats::Stage::SqliteWriteTxn);
         let out = with_ledger_serial(|| -> Result<Vec<_>, MetaError> {
             let mut conn = self.conn.lock();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2834,6 +2842,9 @@ impl MetaEngine {
         pid: u32,
         sid: u64,
     ) -> Result<Option<LockConflict>, MetaError> {
+        // No ledger booking here, but still one IMMEDIATE tx, so it belongs in
+        // the same write-transaction histogram as the ops above.
+        let _w = stats::start(stats::Stage::SqliteWriteTxn);
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = now();

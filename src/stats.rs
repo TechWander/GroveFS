@@ -71,6 +71,9 @@ pub enum Stage {
     MetaSetattr,
     MetaStatfs,
     SqliteRead,
+    // One SQLite IMMEDIATE write tx end to end (ledger-lock wait, statements,
+    // commit) — the counterpart of PgWriteTxn below, which likewise spans its
+    // checkout wait. Recorded at every explicit-tx site in `meta::engine`.
     SqliteWriteTxn,
     SqliteFinalizeCount,
     PgQuery,
@@ -296,6 +299,10 @@ impl Counter {
     }
 }
 
+/// Columns in one line of [`Registry::report_csv`] — the header's field count,
+/// which every data row has to match for a header-keyed reader to work.
+const CSV_COLS: usize = 10;
+
 struct StageStat {
     shards: Vec<Mutex<Histogram<u64>>>,
     bytes: AtomicU64,
@@ -412,7 +419,14 @@ impl Registry {
         out
     }
 
-    /// CSV export for offline plotting (one row per stage).
+    /// CSV export for offline plotting: one row per stage, then one per counter.
+    ///
+    /// Every line — the header included — carries exactly [`CSV_COLS`] fields, so
+    /// a header-keyed reader (`csv.DictReader`, `pandas.read_csv`) gets no
+    /// unnamed trailing column. A counter row puts its value in `ops` (the
+    /// "how many" column) and leaves the sample columns empty; the value is NOT
+    /// parked in `total_us`, which would add an event count to a microsecond
+    /// column and inflate any sum taken down it.
     pub fn report_csv(&self) -> String {
         use std::fmt::Write as _;
         let mut out = String::new();
@@ -431,7 +445,7 @@ impl Registry {
             };
             let _ = writeln!(
                 out,
-                "{},{},{},{},{},{},{},{:.0},{},{},",
+                "{},{},{},{},{},{},{},{:.0},{},{}",
                 stage.name(),
                 stage.group(),
                 n,
@@ -444,9 +458,12 @@ impl Registry {
                 bytes,
             );
         }
+        // The sample columns a counter has nothing to report, left empty rather
+        // than zeroed: a `0` plots as a real sub-us observation.
+        let empty_tail = ",".repeat(CSV_COLS - 3);
         for &c in Counter::ALL {
             let v = self.counters[c as usize].load(Ordering::Relaxed);
-            let _ = writeln!(out, "counter:{},count,,,,,,,{},,", c.name(), v);
+            let _ = writeln!(out, "counter:{},count,{}{}", c.name(), v, empty_tail);
         }
         out
     }
@@ -675,6 +692,50 @@ mod tests {
             csv.lines().count(),
             1 + Stage::ALL.len() + Counter::ALL.len()
         );
+    }
+
+    /// A header-keyed CSV reader (`csv.DictReader`, `pandas.read_csv`) assigns
+    /// column names by position, so rows carrying one field more than the header
+    /// yield an `Unnamed: 10` column — and a counter value parked in `total_us`
+    /// reads as microseconds to anything summing that column. Both shapes are
+    /// pinned here: every line has `CSV_COLS` fields, and a counter's value sits
+    /// in the column actually named `ops`.
+    #[test]
+    fn csv_lines_all_match_the_header_width() {
+        let r = Registry::new();
+        r.record(Stage::ReadBackendTotal, 250, 0);
+        r.add_bytes(Stage::ReadBackendTotal, 4096);
+        r.count(Counter::BytesRead, 4096);
+        let csv = r.report_csv();
+        let header: Vec<&str> = csv.lines().next().unwrap().split(',').collect();
+        assert_eq!(header.len(), CSV_COLS, "header width");
+        let col = |name: &str| {
+            header
+                .iter()
+                .position(|c| *c == name)
+                .unwrap_or_else(|| panic!("no column {name}"))
+        };
+        let (ops, p50, total_us, bytes) = (col("ops"), col("p50_us"), col("total_us"), col("bytes"));
+        for line in csv.lines().skip(1) {
+            let f: Vec<&str> = line.split(',').collect();
+            assert_eq!(f.len(), CSV_COLS, "row {line:?} must match the header");
+            if line.starts_with("counter:") {
+                assert_eq!(f[1], "count", "row kind marker");
+                assert!(!f[ops].is_empty(), "a counter row must carry its value");
+                assert!(f[total_us].is_empty(), "a count is not microseconds");
+                assert!(f[bytes].is_empty(), "a counter row counts no bytes");
+            }
+        }
+        let field = |prefix: &str| -> Vec<&str> {
+            csv.lines()
+                .find(|l| l.starts_with(prefix))
+                .unwrap_or_else(|| panic!("no row {prefix}"))
+                .split(',')
+                .collect()
+        };
+        assert_eq!(field("counter:bytes read,")[ops], "4096");
+        let s = field("read.backend_total,");
+        assert_eq!((s[ops], s[p50], s[total_us], s[bytes]), ("1", "250", "250", "4096"));
     }
 
     #[test]

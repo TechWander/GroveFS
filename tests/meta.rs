@@ -224,3 +224,36 @@ fn epoch_defaults_zero_and_persists_across_reopen() {
     let m2 = MetaEngine::open(&p).unwrap();
     assert_eq!(m2.get_epoch(), 5);
 }
+
+/// `db.sqlite_write_txn` is one of the stages USAGE §8.1 lists as covered, so a
+/// write op has to land in it. A declared-but-never-recorded stage is worse than
+/// no stage: an operator who reads `ops=0` beside a busy `meta.create` concludes
+/// the writes bypass SQLite entirely.
+///
+/// Lives in its own test binary because telemetry is process-global and stays on
+/// once enabled — `stats::tests::disabled_by_default_start_is_none` asserts the
+/// opposite default and would fail on whichever ran first. The count asserted is
+/// a floor: samples from this binary's other write tests can only raise it.
+#[test]
+fn a_write_op_lands_in_the_sqlite_write_txn_histogram() {
+    grovefs::stats::enable(None, None);
+    let m = MetaEngine::open(&tmpdb("stats_txn")).unwrap();
+    m.create_node(ROOT_INO, "f", false, Some("datak"), 0o644, 1000, 1000)
+        .unwrap();
+    m.rename(ROOT_INO, "f", ROOT_INO, "g", false).unwrap();
+    m.unlink(ROOT_INO, "g").unwrap();
+    let line = grovefs::stats::snapshot_text()
+        .lines()
+        .find(|l| l.trim_start().starts_with("db.sqlite_write_txn"))
+        .expect("the stage must be listed in the report")
+        .to_string();
+    let ops: u64 = line
+        .split_whitespace()
+        .find(|w| w.starts_with("ops="))
+        .and_then(|w| w[4..].parse().ok())
+        .unwrap_or(0);
+    assert!(
+        ops >= 3,
+        "create + rename + unlink are three write txns, got ops={ops} in {line:?}"
+    );
+}
