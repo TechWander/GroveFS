@@ -28,8 +28,6 @@ $ cat /mnt/team/docs/readme.txt
 hello from GroveFS
 ```
 
-<!-- Release asset pending: assets/grovefs-demo.gif. Once available, show a real mount → ls → cat recording here. The terminal flow above is runnable today and avoids a broken image link. -->
-
 ## Why GroveFS
 
 - **One machine to many, without code changes**: manager, meta-server, and data-server can run together on one host or spread across many; clients keep using the same `grovefs mount` command.
@@ -63,19 +61,13 @@ The ports below are **example ports** used consistently in this README. They are
 
 A roster is a manager-signed deployment membership document containing meta/data addresses, an epoch, and an expiry; clients use the roster key to verify it.
 
-The diagrams use repository-local SVG files and do not depend on the Mermaid runtime, so they render on GitHub, Gitee, and common IDE previews.
-
 ![Mount bootstrap: the client requests a signed roster from manager, then connects directly to meta-server and data-server](assets/mount-bootstrap.svg)
 
 Key point: manager participates only in mount bootstrap and never proxies file reads or writes. A manager restart or outage does not interrupt an established mount, but new mounts fail closed.
 
-<!-- The diagram uses a repository-local SVG; replace the same file directly for branded artwork. -->
-
 ### Single-host development topology
 
 The single-host tier still runs four independent processes: manager handles mount bootstrap only, meta-server owns authoritative metadata, data-server owns bytes, and mount presents the directory tree to applications through FUSE.
-
-<!-- The diagram uses a repository-local SVG; replace the same file directly for branded artwork. -->
 
 ![Single-host development topology: manager, meta-server, data-server, and mount run as four processes on one Linux host](assets/topology-single-host.svg)
 
@@ -498,8 +490,6 @@ Expected: `--help` lists subcommands such as `mount`, `manager`, `meta-server`, 
 
 The diagram below uses the PostgreSQL production tier: manager issues rosters centrally; two meta-servers serve different view shards; two data-servers form the stripe member set; clients connect directly to meta/data after receiving a roster.
 
-<!-- The diagram uses a repository-local SVG; replace the same file directly for branded artwork. -->
-
 ![Distributed PostgreSQL production topology: central manager bootstrap, multiple meta-server shards, and multiple striped data-servers](assets/topology-distributed.svg)
 
 Sharding and high availability solve different problems: sharding lets different meta-servers serve different views; HA fails one view over between primary and standby. They can be combined, but neither replaces the other.
@@ -703,7 +693,6 @@ Notes:
 
 | Symptom | Check first |
 | --- | --- |
-| The architecture diagram reports a rich-display rendering failure | This README now uses repository-local SVG files. If it still fails, confirm that the Markdown preview allows local images, or open `assets/*.svg` directly. |
 | mount reports roster signature verification failure | `--roster-key-file` must belong to the manager that issued the roster; securely redistribute `roster.key`. |
 | mount reports connection refused or timeout | Use `manager status` to confirm `registered: true`, then verify that every `--advertise-addr` exactly matches `manager define`. |
 | A striped mount fails while some data-servers are healthy | A roster is a declared set; start every member listed in `manager define --data`, or remove retired members from the declaration. |
@@ -830,7 +819,5 @@ GroveFS is licensed under the [Apache License 2.0](LICENSE).
 ## Star History
 
 [![Star History Chart](https://api.star-history.com/svg?repos=TechWander/GroveFS&type=Date)](https://star-history.com/#TechWander/GroveFS&Date)
-
-Star History uses a public SVG API and needs no extra configuration. If it is rate-limited, generate a static SVG with the star-history CLI instead.
 
 **If GroveFS helps you, a Star is the best way to show support.**

@@ -28,8 +28,6 @@ $ cat /mnt/team/docs/readme.txt
 hello from GroveFS
 ```
 
-<!-- 发布素材待就位：assets/grovefs-demo.gif。就位后可在首屏展示真实录制的 mount → ls → cat 演示；当前使用可运行的终端流程占位，避免坏链。 -->
-
 ## 为什么选择 GroveFS
 
 - **单机即用，多机不改码**：manager、meta-server、data-server 可以同机运行，也可以拆到多台机器；客户端始终使用同一条 `grovefs mount`。
@@ -63,19 +61,13 @@ hello from GroveFS
 
 roster 是 manager 签发的部署成员清单，包含 meta/data 地址、epoch 和有效期；客户端使用 roster key 验签。
 
-架构图使用仓库内 SVG，不依赖 Mermaid 运行时；GitHub、Gitee 与常见 IDE 预览均可显示。
-
 ![挂载引导流程：客户端向 manager 请求签名 roster，再直连 meta-server 与 data-server](assets/mount-bootstrap.svg)
 
 关键点：manager 只参与挂载引导，不代理文件读写；已经建立的挂载不会因 manager 重启或宕机而中断，但新挂载会 fail-closed。
 
-<!-- 架构图已使用仓库内 SVG；如需品牌化，可直接替换同名文件。 -->
-
 ### 单机开发拓扑
 
 单机档仍然是四个独立进程：manager 只负责挂载引导，meta-server 管理权威元数据，data-server 管理字节，mount 通过 FUSE 向应用呈现目录树。
-
-<!-- 架构图已使用仓库内 SVG；如需品牌化，可直接替换同名文件。 -->
 
 ![单机开发拓扑：manager、meta-server、data-server 与 mount 四个进程运行在同一台 Linux 主机](assets/topology-single-host.svg)
 
@@ -498,8 +490,6 @@ docker run grovefs:local --help
 
 下图以 PostgreSQL 生产档为例：manager 集中签发 roster；两台 meta-server 服务不同视图分片；两台 data-server 组成条带成员集；客户端拿到 roster 后直连 meta/data。
 
-<!-- 架构图已使用仓库内 SVG；如需品牌化，可直接替换同名文件。 -->
-
 ![PostgreSQL 分布式生产拓扑：manager 集中引导，多 meta-server 分片，多 data-server 条带](assets/topology-distributed.svg)
 
 分片与高可用是两件事：分片让不同 meta-server 服务不同视图；HA 让同一视图在主备之间切换。二者可以组合，但不能互相替代。
@@ -703,7 +693,6 @@ grovefs mount --view team --mountpoint /mnt/team \
 
 | 症状 | 优先检查 |
 | --- | --- |
-| 架构图提示富文本渲染失败 | 本文已改用仓库内 SVG；若仍出现，确认 Markdown 预览器允许加载本地图片，或直接打开 `assets/*.svg`。 |
 | mount 提示 roster 签名验证失败 | `--roster-key-file` 必须对应签发 roster 的 manager；重新安全分发 `roster.key`。 |
 | mount 提示连接拒绝或超时 | 用 `manager status` 确认节点 `registered: true`，并核对 `--advertise-addr` 与 `manager define` 完全一致。 |
 | 条带挂载失败，但部分 data-server 正常 | roster 是声明集；启动 `manager define --data` 中列出的全部成员，或从声明中移除退役成员。 |
@@ -830,7 +819,5 @@ grovefs view --meta-dir /data/cluster export --view team --out team.jsonl
 ## Star History
 
 [![Star History Chart](https://api.star-history.com/svg?repos=TechWander/GroveFS&type=Date)](https://star-history.com/#TechWander/GroveFS&Date)
-
-Star History 使用公开 SVG API，无需额外配置；若遇到限流，可改用 star-history CLI 生成静态 SVG。
 
 **如果 GroveFS 帮到了你，点个 Star 是最好的支持。**
