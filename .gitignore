@@ -106,8 +106,12 @@
 /docs_theme_*.png
 /docs_s*.png
 
-# .build-bin tracks the test/bench scripts and the pkg-config wrapper,
-# but never its run output or captured logs.
+# .build-bin 里的台架脚本与跑出来的产物都留在本地:上面那条用户规则已经把整个
+# 点目录一刀切排除(`/.*/` 不会被下探),所以下面三条在本仓里**不生效** —— 它们
+# 是保险带:若哪天放宽那条规则,它们立即接管,保证 `logs/`、`*.out`、`*.log`
+# 这三类跑出来的字节不会被顺手入库。要改就得连顶部规则一起改,别只动这里。
+# 文档里那些套件计数声称的真值来处也是这个约定:板日志只在本地,
+# suitenumbers.py 在一棵新 clone 里拿不到板日志会判红而不是 skip。
 /.build-bin/logs/
 /.build-bin/*.out
 
@@ -115,6 +119,10 @@
 /edge_run.txt
 /.build-bin/*.log
 *.run.log
+
+# 手工试跑留在仓里的临时目录(台架的 --home / 数据目录等)。不忽略的话它们会
+# 以 `?? tmp/` 挂在 git status 里,一次 `git add -A` 就把台架产物入库。
+/tmp/
 
 # LaTeX build artifacts under paper/ (only the .tex source is tracked; the
 # rest are regenerable by latexmk/pdflatex).
