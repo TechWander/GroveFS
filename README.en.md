@@ -61,7 +61,7 @@ The ports below are **example ports** used consistently in this README. They are
 
 A roster is a manager-signed deployment membership document containing meta/data addresses, an epoch, and an expiry; clients use the roster key to verify it.
 
-![Mount bootstrap: the client requests a signed roster from manager, then connects directly to meta-server and data-server](assets/mount-bootstrap.svg)
+![Mount bootstrap: the client requests a signed roster from manager, then connects directly to meta-server and data-server](assets/mount-bootstrap-en.svg)
 
 Key point: manager participates only in mount bootstrap and never proxies file reads or writes. A manager restart or outage does not interrupt an established mount, but new mounts fail closed.
 
@@ -69,7 +69,7 @@ Key point: manager participates only in mount bootstrap and never proxies file r
 
 The single-host tier still runs four independent processes: manager handles mount bootstrap only, meta-server owns authoritative metadata, data-server owns bytes, and mount presents the directory tree to applications through FUSE.
 
-![Single-host development topology: manager, meta-server, data-server, and mount run as four processes on one Linux host](assets/topology-single-host.svg)
+![Single-host development topology: manager, meta-server, data-server, and mount run as four processes on one Linux host](assets/topology-single-host-en.svg)
 
 ### Metadata deployment shapes
 
@@ -288,7 +288,7 @@ The web process does not replace meta-server and does not hold database credenti
 
 ### Request path
 
-![Web console architecture: a browser reaches the standalone web process over HTTP, web calls the meta-server control-plane API, and meta-server reads or writes SQLite or PostgreSQL](assets/web-architecture.svg)
+![Web console architecture: a browser reaches the standalone web process over HTTP, web calls the meta-server control-plane API, and meta-server reads or writes SQLite or PostgreSQL](assets/web-architecture-en.svg)
 
 核心：浏览器只面向 web，治理 ACL 与数据库访问仍由 meta-server 控制。 / Core: browsers face only web; meta-server retains governance ACLs and database access.
 
@@ -355,7 +355,7 @@ MCP exposes exactly 10 control-plane tools. They operate on view definitions and
 
 ### Call path
 
-![MCP architecture: an AI client starts the grovefs mcp child process, exchanges JSON-RPC over stdin/stdout, and the process reads or writes metadata locally or sends governance requests to a remote control port](assets/mcp-flow.svg)
+![MCP architecture: an AI client starts the grovefs mcp child process, exchanges JSON-RPC over stdin/stdout, and the process reads or writes metadata locally or sends governance requests to a remote control port](assets/mcp-flow-en.svg)
 
 核心：客户端拥有 MCP 子进程，工具调用最终复用 CLI 的库函数与元数据契约。 / Core: the client owns the MCP child process, whose tools reuse the CLI library contract and metadata store.
 
@@ -490,7 +490,7 @@ Expected: `--help` lists subcommands such as `mount`, `manager`, `meta-server`, 
 
 The diagram below uses the PostgreSQL production tier: manager issues rosters centrally; two meta-servers serve different view shards; two data-servers form the stripe member set; clients connect directly to meta/data after receiving a roster.
 
-![Distributed PostgreSQL production topology: central manager bootstrap, multiple meta-server shards, and multiple striped data-servers](assets/topology-distributed.svg)
+![Distributed PostgreSQL production topology: central manager bootstrap, multiple meta-server shards, and multiple striped data-servers](assets/topology-distributed-en.svg)
 
 Sharding and high availability solve different problems: sharding lets different meta-servers serve different views; HA fails one view over between primary and standby. They can be combined, but neither replaces the other.
 

@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 900" role="img" aria-labelledby="title desc">
+  <title id="title">GroveFS MCP agent interface call flow</title>
+  <desc id="desc">An AI client starts the grovefs mcp child process on demand, exchanges newline-delimited JSON-RPC 2.0 messages over stdin and stdout; the MCP process can open SQLite, PostgreSQL, or treedb control planes locally, or send governance requests to a remote meta-server control port through --control-server, without mounting a filesystem.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
+    </marker>
+    <marker id="arrowBlue" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrowGreen" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#059669"/>
+    </marker>
+    <marker id="arrowAmber" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#d97706"/>
+    </marker>
+    <style>
+      .bg { fill: #ffffff; stroke: #e2e8f0; }
+      .box { fill: #f8fafc; stroke: #94a3b8; stroke-width: 1.5; }
+      .box-blue { fill: #eff6ff; stroke: #2563eb; stroke-width: 1.5; }
+      .box-green { fill: #ecfdf5; stroke: #059669; stroke-width: 1.5; }
+      .box-amber { fill: #fffbeb; stroke: #d97706; stroke-width: 1.5; }
+      .box-purple { fill: #f5f3ff; stroke: #7c3aed; stroke-width: 1.5; }
+      .flow { fill: none; stroke: #475569; stroke-width: 2; marker-end: url(#arrow); }
+      .flow-blue { fill: none; stroke: #2563eb; stroke-width: 2; marker-end: url(#arrowBlue); }
+      .flow-green { fill: none; stroke: #059669; stroke-width: 2; marker-end: url(#arrowGreen); }
+      .flow-amber { fill: none; stroke: #d97706; stroke-width: 2; marker-end: url(#arrowAmber); }
+      .spawn { fill: none; stroke: #7c3aed; stroke-width: 2; stroke-dasharray: 7 6; marker-end: url(#arrow); }
+      .title { fill: #0f172a; font-size: 22px; font-weight: 700; text-anchor: middle; dominant-baseline: middle; }
+      .node { fill: #0f172a; font-size: 19px; font-weight: 700; text-anchor: middle; dominant-baseline: middle; }
+      .label { fill: #334155; font-size: 14px; text-anchor: middle; dominant-baseline: middle; }
+      .step { fill: #0f172a; font-size: 14px; font-weight: 600; text-anchor: middle; dominant-baseline: middle; }
+      .note { fill: #475569; font-size: 14px; text-anchor: middle; dominant-baseline: middle; }
+      text { font-family: Inter, "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="8" y="8" width="1264" height="884" rx="20"/>
+  <text class="title" x="640" y="42">MCP agent interface: AI client -> stdio JSON-RPC -> local control plane / remote governance</text>
+
+  <rect class="box-blue" x="50" y="225" width="220" height="185" rx="14"/>
+  <text class="node" x="160" y="260">AI client</text>
+  <text class="label" x="160" y="295">Claude Desktop, etc.</text>
+  <text class="label" x="160" y="323">reads tools/list</text>
+  <text class="label" x="160" y="351">issues tools/call</text>
+  <text class="label" x="160" y="379">manages process lifecycle</text>
+
+  <rect class="box-purple" x="350" y="205" width="270" height="225" rx="14"/>
+  <text class="node" x="485" y="240">grovefs mcp</text>
+  <text class="label" x="485" y="275">child process spawned on demand</text>
+  <text class="label" x="485" y="303">no listening port</text>
+  <text class="label" x="485" y="331">newline-delimited JSON-RPC 2.0</text>
+  <text class="label" x="485" y="359">protocol 2025-06-18</text>
+  <text class="label" x="485" y="387">10 control-plane tools</text>
+
+  <rect class="box-green" x="710" y="205" width="250" height="225" rx="14"/>
+  <text class="node" x="835" y="240">shared library calls</text>
+  <text class="label" x="835" y="275">grovefs::mcp</text>
+  <text class="label" x="835" y="303">same contract as grovefs view</text>
+  <text class="label" x="835" y="331">same validation and refusal text</text>
+  <text class="label" x="835" y="359">define / alias / fork / graft</text>
+  <text class="label" x="835" y="387">metadata only</text>
+
+  <rect class="box-amber" x="1050" y="205" width="190" height="225" rx="14"/>
+  <text class="node" x="1145" y="240">metadata backend</text>
+  <rect class="box" x="1070" y="265" width="150" height="42" rx="8"/>
+  <text class="label" x="1145" y="287">SQLite</text>
+  <rect class="box" x="1070" y="318" width="150" height="42" rx="8"/>
+  <text class="label" x="1145" y="340">PostgreSQL</text>
+  <rect class="box" x="1070" y="371" width="150" height="42" rx="8"/>
+  <text class="label" x="1145" y="393">treedb (feature)</text>
+
+  <path class="spawn" d="M270 265 H350"/>
+  <text class="step" x="310" y="245">spawn</text>
+  <path class="flow-blue" d="M270 345 H350"/>
+  <text class="step" x="310" y="325">stdin/stdout</text>
+  <path class="flow" d="M620 315 H710"/>
+  <text class="step" x="665" y="295">library call</text>
+  <path class="flow-green" d="M960 315 H1050"/>
+  <text class="step" x="1005" y="295">read/write metadata</text>
+
+  <path class="flow-blue" d="M485 430 V550 H710"/>
+  <text class="step" x="597" y="532">--control-server</text>
+  <rect class="box-blue" x="710" y="500" width="250" height="100" rx="14"/>
+  <text class="node" x="835" y="532">remote meta-server</text>
+  <text class="label" x="835" y="562">--control-listen + admin key</text>
+  <path class="flow-amber" d="M960 550 H1145 V430"/>
+
+  <text class="note" x="640" y="780">MCP is not a long-running network service: the client owns the child process, and JSON-RPC messages travel only over stdin/stdout.</text>
+  <text class="note" x="640" y="812">"One contract, two entrances": MCP and the CLI subcommands reuse the same implementation, keeping the tool surface and validation semantics aligned.</text>
+  <text class="note" x="640" y="860">Boundary: no FUSE mount and no object-byte reads; local mode can use --require-api-key, while remote mode authenticates with the server admin key and writes audit records.</text>
+</svg>

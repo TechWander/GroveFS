@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 760" role="img" aria-labelledby="title desc">
+  <title id="title">GroveFS distributed PostgreSQL production topology</title>
+  <desc id="desc">Multiple FUSE clients obtain signed rosters from a central manager, then connect directly to sharded meta-servers and striped data-servers. Meta-servers share a PostgreSQL control plane and per-view schemas.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
+    </marker>
+    <marker id="arrowBlue" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrowGreen" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#059669"/>
+    </marker>
+    <marker id="arrowAmber" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#d97706"/>
+    </marker>
+    <style>
+      .bg { fill: #ffffff; stroke: #e2e8f0; }
+      .group { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1.5; stroke-dasharray: 8 6; }
+      .box { fill: #ffffff; stroke: #94a3b8; stroke-width: 1.5; }
+      .box-blue { fill: #eff6ff; stroke: #2563eb; stroke-width: 1.5; }
+      .box-green { fill: #ecfdf5; stroke: #059669; stroke-width: 1.5; }
+      .box-amber { fill: #fffbeb; stroke: #d97706; stroke-width: 1.5; }
+      .box-violet { fill: #f5f3ff; stroke: #7c3aed; stroke-width: 1.5; }
+      .flow { fill: none; stroke: #475569; stroke-width: 2; marker-end: url(#arrow); }
+      .flow-blue { fill: none; stroke: #2563eb; stroke-width: 2; marker-end: url(#arrowBlue); }
+      .flow-green { fill: none; stroke: #059669; stroke-width: 2; marker-end: url(#arrowGreen); }
+      .flow-amber { fill: none; stroke: #d97706; stroke-width: 2; stroke-dasharray: 7 5; marker-end: url(#arrowAmber); }
+      .title { fill: #0f172a; font-size: 20px; font-weight: 700; text-anchor: middle; dominant-baseline: middle; }
+      .group-title { fill: #64748b; font-size: 14px; font-weight: 600; text-anchor: start; dominant-baseline: middle; }
+      .label { fill: #334155; font-size: 13px; text-anchor: middle; dominant-baseline: middle; }
+      .small { fill: #64748b; font-size: 12px; text-anchor: middle; dominant-baseline: middle; }
+      text { font-family: Inter, "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="8" y="8" width="1384" height="744" rx="20"/>
+  <text class="title" x="700" y="30">PostgreSQL production topology: central bootstrap + metadata sharding + data striping</text>
+
+  <rect class="group" x="30" y="70" width="220" height="600" rx="16"/>
+  <text class="group-title" x="50" y="94">Clients</text>
+  <rect class="box-blue" x="55" y="145" width="170" height="86" rx="12"/>
+  <text class="title" x="140" y="177">mount · FUSE</text>
+  <text class="small" x="140" y="207">client 1</text>
+  <rect class="box-blue" x="55" y="405" width="170" height="86" rx="12"/>
+  <text class="title" x="140" y="437">mount · FUSE</text>
+  <text class="small" x="140" y="467">client 2</text>
+
+  <rect class="group" x="285" y="250" width="230" height="220" rx="16"/>
+  <text class="group-title" x="305" y="274">Central bootstrap</text>
+  <rect class="box-amber" x="310" y="305" width="180" height="110" rx="12"/>
+  <text class="title" x="400" y="337">manager</text>
+  <text class="small" x="400" y="367">:50055</text>
+  <text class="small" x="400" y="392">issues signed rosters</text>
+
+  <rect class="group" x="570" y="70" width="340" height="290" rx="16"/>
+  <text class="group-title" x="590" y="94">Metadata sharding</text>
+  <rect class="box-green" x="600" y="125" width="280" height="88" rx="12"/>
+  <text class="title" x="740" y="157">meta-server m1</text>
+  <text class="small" x="740" y="187">:50110 / :50111</text>
+  <rect class="box-green" x="600" y="240" width="280" height="88" rx="12"/>
+  <text class="title" x="740" y="272">meta-server m2</text>
+  <text class="small" x="740" y="302">:50110 / :50111</text>
+
+  <rect class="group" x="570" y="395" width="340" height="275" rx="16"/>
+  <text class="group-title" x="590" y="419">Data striping</text>
+  <rect class="box-green" x="600" y="450" width="280" height="88" rx="12"/>
+  <text class="title" x="740" y="482">data-server 0</text>
+  <text class="small" x="740" y="512">:50100 · member-id 0</text>
+  <rect class="box-green" x="600" y="565" width="280" height="88" rx="12"/>
+  <text class="title" x="740" y="597">data-server 1</text>
+  <text class="small" x="740" y="627">:50100 · member-id 1</text>
+
+  <rect class="box-violet" x="1060" y="175" width="280" height="360" rx="16"/>
+  <text class="title" x="1200" y="215">PostgreSQL</text>
+  <text class="small" x="1200" y="250">shared control plane</text>
+  <text class="title" x="1200" y="292">grovefs_control</text>
+  <line x1="1095" y1="320" x2="1305" y2="320" stroke="#c4b5fd" stroke-width="1.5"/>
+  <text class="small" x="1200" y="352">one schema per view</text>
+  <text class="small" x="1200" y="385">metadata · placement tables · keys · audit</text>
+  <text class="small" x="1200" y="455">database-level HA / backups / PITR</text>
+
+  <path class="flow-amber" d="M225 175 C260 175 260 330 310 330"/>
+  <text class="label" x="268" y="245">1. request roster</text>
+  <path class="flow-amber" d="M225 435 C260 435 260 390 310 390"/>
+  <text class="label" x="268" y="475">1. request roster</text>
+
+  <path class="flow-amber" d="M310 345 C270 345 270 205 225 205"/>
+  <text class="label" x="268" y="315">signed roster</text>
+  <path class="flow-amber" d="M310 385 C270 385 270 465 225 465"/>
+  <text class="label" x="268" y="425">signed roster</text>
+
+  <path class="flow-blue" d="M225 195 C420 195 460 150 600 150"/>
+  <text class="label" x="430" y="132">2. metadata RPC</text>
+  <path class="flow-blue" d="M225 215 C440 215 470 275 600 275"/>
+  <path class="flow-blue" d="M225 455 C420 455 460 150 600 150"/>
+  <path class="flow-blue" d="M225 475 C440 475 470 275 600 275"/>
+
+  <path class="flow-green" d="M225 215 C420 215 470 480 600 480"/>
+  <text class="label" x="430" y="525">3. data RPC / striping</text>
+  <path class="flow-green" d="M225 235 C440 235 490 595 600 595"/>
+  <path class="flow-green" d="M225 455 C420 455 470 480 600 480"/>
+  <path class="flow-green" d="M225 475 C440 475 490 595 600 595"/>
+
+  <path class="flow" d="M880 165 C970 165 970 280 1060 280"/>
+  <path class="flow" d="M880 280 C970 280 970 340 1060 340"/>
+  <text class="label" x="970" y="225">shared control plane</text>
+  <text class="label" x="970" y="390">placement table</text>
+
+  <text class="small" x="700" y="712">Sharding and HA are orthogonal: sharding lets different meta-servers serve different views; HA fails one view over between primary and standby</text>
+</svg>

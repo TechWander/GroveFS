@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" role="img" aria-labelledby="title desc">
+  <title id="title">GroveFS Web console request flow</title>
+  <desc id="desc">A browser accesses the standalone grovefs web process over HTTP; the web process calls the meta-server control-plane API with an admin key; meta-server checks accounts and ACLs and reads or writes the SQLite or PostgreSQL metadata backend.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
+    </marker>
+    <marker id="arrowBlue" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrowGreen" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#059669"/>
+    </marker>
+    <marker id="arrowAmber" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#d97706"/>
+    </marker>
+    <style>
+      .bg { fill: #ffffff; stroke: #e2e8f0; }
+      .box { fill: #f8fafc; stroke: #94a3b8; stroke-width: 1.5; }
+      .box-blue { fill: #eff6ff; stroke: #2563eb; stroke-width: 1.5; }
+      .box-green { fill: #ecfdf5; stroke: #059669; stroke-width: 1.5; }
+      .box-amber { fill: #fffbeb; stroke: #d97706; stroke-width: 1.5; }
+      .box-purple { fill: #f5f3ff; stroke: #7c3aed; stroke-width: 1.5; }
+      .flow { fill: none; stroke: #475569; stroke-width: 2; marker-end: url(#arrow); }
+      .flow-blue { fill: none; stroke: #2563eb; stroke-width: 2; marker-end: url(#arrowBlue); }
+      .flow-green { fill: none; stroke: #059669; stroke-width: 2; marker-end: url(#arrowGreen); }
+      .flow-amber { fill: none; stroke: #d97706; stroke-width: 2; marker-end: url(#arrowAmber); }
+      .title { fill: #0f172a; font-size: 22px; font-weight: 700; text-anchor: middle; dominant-baseline: middle; }
+      .node { fill: #0f172a; font-size: 19px; font-weight: 700; text-anchor: middle; dominant-baseline: middle; }
+      .label { fill: #334155; font-size: 14px; text-anchor: middle; dominant-baseline: middle; }
+      .step { fill: #0f172a; font-size: 14px; font-weight: 600; text-anchor: middle; dominant-baseline: middle; }
+      .note { fill: #475569; font-size: 14px; text-anchor: middle; dominant-baseline: middle; }
+      text { font-family: Inter, "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="8" y="8" width="1264" height="704" rx="20"/>
+  <text class="title" x="640" y="42">Web console: browser -> standalone gateway -> meta-server control plane -> metadata backend</text>
+
+  <rect class="box-blue" x="50" y="235" width="220" height="170" rx="14"/>
+  <text class="node" x="160" y="270">Browser client</text>
+  <text class="label" x="160" y="305">SPA / login session</text>
+  <text class="label" x="160" y="333">CSRF token</text>
+  <text class="label" x="160" y="361">five core management pages</text>
+
+  <rect class="box-purple" x="360" y="210" width="270" height="220" rx="14"/>
+  <text class="node" x="495" y="245">grovefs web</text>
+  <text class="label" x="495" y="280">standalone process / HTTP gateway</text>
+  <text class="label" x="495" y="308">embedded SPA and static assets</text>
+  <text class="label" x="495" y="336">sessions, CSRF, routing policy</text>
+  <text class="label" x="495" y="364">holds one admin-scope key</text>
+  <text class="label" x="495" y="392">does not connect directly to databases</text>
+
+  <rect class="box-green" x="720" y="210" width="270" height="220" rx="14"/>
+  <text class="node" x="855" y="245">meta-server</text>
+  <text class="label" x="855" y="280">--control-listen</text>
+  <text class="label" x="855" y="308">control-plane API</text>
+  <text class="label" x="855" y="336">account recheck + ACL validation</text>
+  <text class="label" x="855" y="364">audit and metadata transactions</text>
+  <text class="label" x="855" y="392">authoritative governance boundary</text>
+
+  <rect class="box-amber" x="1060" y="210" width="180" height="220" rx="14"/>
+  <text class="node" x="1150" y="245">metadata backend</text>
+  <rect class="box" x="1080" y="270" width="140" height="55" rx="9"/>
+  <text class="label" x="1150" y="298">SQLite files</text>
+  <rect class="box" x="1080" y="345" width="140" height="55" rx="9"/>
+  <text class="label" x="1150" y="373">PostgreSQL</text>
+
+  <path class="flow-blue" d="M270 300 H360"/>
+  <text class="step" x="315" y="280">1. HTTP</text>
+  <path class="flow" d="M630 320 H720"/>
+  <text class="step" x="675" y="300">2. control-plane API</text>
+  <path class="flow-green" d="M990 340 H1060"/>
+  <text class="step" x="1025" y="320">3. read/write</text>
+
+  <text class="note" x="640" y="500">The browser faces only web; web translates the session into an account / ip that the control plane understands, and meta-server enforces the same governance ACL.</text>
+  <text class="note" x="640" y="532">At startup, web first calls info to probe the control plane and credentials; if the probe fails, it does not bind the listening port.</text>
+  <text class="note" x="640" y="580">Security boundary: database credentials never enter the browser and are not held solely by web; use an SSH tunnel or TLS reverse proxy for remote access.</text>
+</svg>
