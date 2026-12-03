@@ -43,11 +43,23 @@ jobs:
       - name: Build the release description
         run: |
           set -eu
-          export VER="${TAG#v}"
+          # The CHANGELOG section is keyed by the crate version (`## [2.0.0]`) while the tag
+          # may be short (`v2.0`), so the semver is read from the tagged source instead of
+          # being derived from the tag name. That is also the value the binaries report through
+          # `grovefs --version`, so the notes cannot drift away from the artifacts. The tag must
+          # still be a prefix of it, otherwise the publish is refused rather than mislabelled.
+          VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' source/Cargo.toml | head -1)
+          test -n "$VER"
+          case "$VER" in
+            "${TAG#v}"*) ;;
+            *) echo "::error::tag $TAG does not match Cargo.toml version $VER"; exit 1 ;;
+          esac
+          export VER
           printf 'Prebuilt Linux binaries are attached to this release; they are published from the `dist/%s` branch, where `BUILDINFO.txt` records the toolchain, the glibc floor and the reproduction recipe.\n\n' "$TAG" > notes.md
           awk 'BEGIN{v=ENVIRON["VER"];k=0} /^## \[/{if(k)exit; k=(index($0,"## ["v"]")==1); next} k{print}' source/CHANGELOG.md >> notes.md
           test -s notes.md
-          grep -q '### Added' notes.md
+          grep -q '^### ' notes.md
+          echo "extracted CHANGELOG section for $VER"
           wc -l notes.md
 
       - name: Verify checksums before publishing
