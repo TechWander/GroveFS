@@ -141,7 +141,7 @@ PG 基础控制面的 6 张表是 `api_keys`、`mcp_calls`、`view_defs`、`web_
 - Rust 稳定版工具链；SQLite 已 bundled，无需安装数据库或 `libfuse` 开发包。
 - 三个空闲端口：manager `50055`、meta-server 挂载面 `50110`、data-server `50100`。
 
-> 当前 [Releases](https://github.com/TechWander/GroveFS/releases) 尚未提供预编译资产，因此以下从源码构建。Gitee 用户可把克隆地址换成 `https://gitee.com/techwanderer/grovefs.git`。
+> 从 [`v2.0`](https://github.com/TechWander/GroveFS/releases/tag/v2.0) 起 [Releases](https://github.com/TechWander/GroveFS/releases) 提供 Linux 预编译产物：x86_64（gnu 与 musl）、aarch64（gnu）、armv7（gnueabihf，硬浮点）；同一批文件也在 `dist/v2.0` 孤儿分支上，Gitee 侧可直接取。取用命令、SHA-256 与 glibc 下限见该分支的 `README.md` 与 `BUILDINFO.txt`。下面的快速上手仍走源码构建——改过代码后这条路径能直接复现；产物是按显式 target triple 定向构建的，与只跑 `cargo build --release` 的本机产物不是同一串字节。Gitee 用户可把克隆地址换成 `https://gitee.com/techwanderer/grovefs.git`。
 
 ### 第 1 步：构建并设置路径
 

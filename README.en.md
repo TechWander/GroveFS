@@ -141,7 +141,7 @@ Trees live in the shared engine pool, while routing and governance stay in share
 - A stable Rust toolchain. SQLite is bundled, so no database or `libfuse` development package is required.
 - Three free ports: manager `50055`, meta-server mount plane `50110`, and data-server `50100`.
 
-> The [Releases](https://github.com/TechWander/GroveFS/releases) page does not provide prebuilt binaries yet, so the steps below build from source. Gitee users can replace the clone URL with `https://gitee.com/techwanderer/grovefs.git`.
+> Since [`v2.0`](https://github.com/TechWander/GroveFS/releases/tag/v2.0) the [Releases](https://github.com/TechWander/GroveFS/releases) page carries prebuilt Linux binaries: x86_64 (gnu and musl), aarch64 (gnu) and armv7 (gnueabihf, hard float); the same files also live on the `dist/v2.0` orphan branch, which is the convenient route from Gitee. That branch's `README.md` and `BUILDINFO.txt` give the fetch commands, the SHA-256 sums and the glibc floor. The quick start below still builds from source - after a code change that is the path you can reproduce directly; note the artifacts are built for an explicit target triple, which is not the same byte string as a plain host `cargo build --release`. Gitee users can replace the clone URL with `https://gitee.com/techwanderer/grovefs.git`.
 
 ### Step 1: build and set paths
 
