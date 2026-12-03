@@ -2,7 +2,11 @@
 
 ## Supported versions
 
-GroveFS is currently on the `0.1.0` source baseline. Security fixes are applied to the latest `master` branch. Older tags or downstream forks may not receive backports.
+GroveFS releases are cut from the `master` branch. The current baseline is `2.0.0`
+(tag `v2.0`; prebuilt Linux binaries on the `dist/v2.0` branch). Security fixes are
+applied to the latest `master` branch and shipped with the next release. The previous
+tag (`v1.0`), the `0.1.0` source baseline it carries, and downstream forks may not
+receive backports.
 
 ## Reporting a vulnerability
 

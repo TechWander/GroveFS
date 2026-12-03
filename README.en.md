@@ -6,7 +6,7 @@
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/language-Rust-orange.svg)](https://www.rust-lang.org/)
-[![Cargo version](https://img.shields.io/badge/cargo--version-0.1.0-blue.svg)](Cargo.toml)
+[![Cargo version](https://img.shields.io/badge/cargo--version-2.0.0-blue.svg)](Cargo.toml)
 [![CI](https://github.com/TechWander/GroveFS/actions/workflows/ci.yml/badge.svg)](https://github.com/TechWander/GroveFS/actions/workflows/ci.yml)
 [![GitHub release](https://img.shields.io/github/v/release/TechWander/GroveFS)](https://github.com/TechWander/GroveFS/releases)
 [![GitHub downloads](https://img.shields.io/github/downloads/TechWander/GroveFS/total.svg)](https://github.com/TechWander/GroveFS/releases)
@@ -805,7 +805,7 @@ grovefs view --meta-dir /data/cluster export --view team --out team.jsonl
 
 ## Current development focus
 
-The current source version is **Cargo 0.1.0**. The master branch focuses on manager-based mount bootstrap, the five-page web console, remote governance, multi-meta-server sharding, elastic PostgreSQL pools, and the experimental treedb backend. Use [Releases](https://github.com/TechWander/GroveFS/releases) and [CHANGELOG.md](CHANGELOG.md) for release history; this README does not duplicate the full changelog.
+The current source version is **Cargo 2.0.0** (tag `v2.0`; prebuilt Linux binaries live on the `dist/v2.0` orphan branch). The master branch focuses on manager-based mount bootstrap, the five-page web console, remote governance, multi-meta-server sharding, elastic PostgreSQL pools, and the experimental treedb backend. Use [Releases](https://github.com/TechWander/GroveFS/releases) and [CHANGELOG.md](CHANGELOG.md) for release history; this README does not duplicate the full changelog.
 
 ## Community and contributing
 

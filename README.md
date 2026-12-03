@@ -6,7 +6,7 @@
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/language-Rust-orange.svg)](https://www.rust-lang.org/)
-[![Cargo version](https://img.shields.io/badge/cargo--version-0.1.0-blue.svg)](Cargo.toml)
+[![Cargo version](https://img.shields.io/badge/cargo--version-2.0.0-blue.svg)](Cargo.toml)
 [![CI](https://github.com/TechWander/GroveFS/actions/workflows/ci.yml/badge.svg)](https://github.com/TechWander/GroveFS/actions/workflows/ci.yml)
 [![GitHub release](https://img.shields.io/github/v/release/TechWander/GroveFS)](https://github.com/TechWander/GroveFS/releases)
 [![GitHub downloads](https://img.shields.io/github/downloads/TechWander/GroveFS/total.svg)](https://github.com/TechWander/GroveFS/releases)
@@ -805,7 +805,7 @@ grovefs view --meta-dir /data/cluster export --view team --out team.jsonl
 
 ## 当前开发版聚焦
 
-当前源码版本为 **Cargo 0.1.0**，master 重点能力包括：manager 统一挂载引导、五页 Web 管理台、远程治理面、多 meta-server 分片、PostgreSQL 连接池弹性，以及实验性 treedb 后端。完整发布记录请以 [Releases](https://github.com/TechWander/GroveFS/releases) 和 [CHANGELOG.md](CHANGELOG.md) 为准；README 不复制完整变更历史。
+当前源码版本为 **Cargo 2.0.0**（对应标签 `v2.0`，Linux 预编译产物在 `dist/v2.0` 孤儿分支），master 重点能力包括：manager 统一挂载引导、五页 Web 管理台、远程治理面、多 meta-server 分片、PostgreSQL 连接池弹性，以及实验性 treedb 后端。完整发布记录请以 [Releases](https://github.com/TechWander/GroveFS/releases) 和 [CHANGELOG.md](CHANGELOG.md) 为准；README 不复制完整变更历史。
 
 ## 社区与贡献
 
