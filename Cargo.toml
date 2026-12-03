@@ -154,7 +154,20 @@ postgres = { version = "0.19", default-features = false, optional = true }
 # data dirs written by the v0.3.7 pin need `treedb-migrate` before the v0.10.0
 # server opens them, and an old-protocol server refuses the new client at
 # VersionBegin (by design: no silent cross-generation reads).
-treedb = { git = "https://github.com/TechWander/treedb.git", tag = "v0.10.0", optional = true }
+#
+# Why v0.10.0 -> v2.0.0: NOT a protocol or format step. `PROTOCOL_VERSION` is 9
+# and `SNAP_VERSION` is 4 on both tags, and the engine's own rule is that only a
+# handshake/on-disk change moves those, so no `treedb-migrate` is needed and an
+# existing engine data dir opens either way. What the jump buys is the 11 fix()
+# commits in between: audit flush now actually reaches the mirror at all four
+# break points (plus a new `src/persist/mirror.rs`), key rotation upserts the
+# mirrored auth row, three engine accounting bugs (parent nlink on directory
+# overwrite, refcount byte delta on re-submit, fail-closed rename cycle walk),
+# a frame-completeness check that reads payload and not just the header, online
+# backup trimming its last batch to `stop_at`, a swallowed snapshot-seal fsync
+# error, and RAII guards on the epoll fds. `Client` only gained `pending_bytes`
+# — nothing our `src/treedb_store.rs` calls was renamed or removed.
+treedb = { git = "https://github.com/TechWander/treedb.git", tag = "v2.0.0", optional = true }
 # Opt-in per-stage latency telemetry (src/stats.rs): high-dynamic-range histograms
 # for offline bottleneck diagnosis. Pure-Rust, zero deps. Only touched when
 # `--stats` / `GROVEFS_STATS=1` is on; the disabled path costs one atomic load.
