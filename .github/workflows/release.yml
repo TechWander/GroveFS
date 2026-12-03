@@ -1,0 +1,67 @@
+name: Release
+
+# Publishes the GitHub Release for a version tag. The binaries themselves are NOT
+# built here: they live on the `dist/<tag>` orphan branch (see `BUILDINFO.txt`
+# there for the exact toolchain and reproduction recipe), and this workflow only
+# mirrors them onto the release page, with the matching `CHANGELOG.md` section as
+# the English description. Keeping the build out of CI is what makes the published
+# bytes identical to the ones the glibc-floor build host produced.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to publish (e.g. v2.0)'
+        required: true
+        default: 'v2.0'
+
+permissions:
+  contents: write
+
+jobs:
+  github-release:
+    name: Publish release assets
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - name: Check out the tagged source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          path: source
+
+      - name: Check out the artifact branch
+        uses: actions/checkout@v4
+        with:
+          ref: dist/${{ env.TAG }}
+          path: artifacts
+
+      - name: Build the release description
+        run: |
+          set -eu
+          export VER="${TAG#v}"
+          printf 'Prebuilt Linux binaries are attached to this release; they are published from the `dist/%s` branch, where `BUILDINFO.txt` records the toolchain, the glibc floor and the reproduction recipe.\n\n' "$TAG" > notes.md
+          awk 'BEGIN{v=ENVIRON["VER"];k=0} /^## \[/{if(k)exit; k=(index($0,"## ["v"]")==1); next} k{print}' source/CHANGELOG.md >> notes.md
+          test -s notes.md
+          grep -q '### Added' notes.md
+          wc -l notes.md
+
+      - name: Verify checksums before publishing
+        working-directory: artifacts
+        run: sha256sum --check SHA256SUMS.txt
+
+      - name: Create the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: GroveFS ${{ env.TAG }}
+          body_path: notes.md
+          fail_on_unmatched_files: true
+          files: |
+            artifacts/dist/*.tar.gz
+            artifacts/SHA256SUMS.txt
+            artifacts/BUILDINFO.txt
