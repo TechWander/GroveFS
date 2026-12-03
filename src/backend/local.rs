@@ -473,6 +473,12 @@ impl StorageBackend for LocalBackend {
         Ok(ObjectPage { rows, next })
     }
 
+    // `FsStat` stores everything as u64, but `struct statvfs` declares these members
+    // as `c_ulong` / `fs*cnt_t`, which are 32 bit on armv7 and 64 bit on x86_64. The
+    // casts below are therefore no-ops on a 64-bit host and load-bearing on a 32-bit
+    // one, so `clippy::unnecessary_cast` is silenced for this function only (it would
+    // fire on every field there, and dropping the casts breaks the 32-bit build).
+    #[allow(clippy::unnecessary_cast)]
     fn statvfs(&self) -> io::Result<FsStat> {
         let croot = std::ffi::CString::new(self.root.as_os_str().as_encoded_bytes())
             .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
@@ -481,12 +487,12 @@ impl StorageBackend for LocalBackend {
             return Err(io::Error::last_os_error());
         }
         Ok(FsStat {
-            tblocks: sv.f_blocks,
-            bfree: sv.f_bfree,
-            bavail: sv.f_bavail,
-            files: sv.f_files,
-            ffree: sv.f_ffree,
-            bsize: sv.f_bsize,
+            tblocks: sv.f_blocks as u64,
+            bfree: sv.f_bfree as u64,
+            bavail: sv.f_bavail as u64,
+            files: sv.f_files as u64,
+            ffree: sv.f_ffree as u64,
+            bsize: sv.f_bsize as u64,
             namemax: sv.f_namemax as u32,
         })
     }
