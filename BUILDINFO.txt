@@ -1,0 +1,260 @@
+GroveFS v2.0 - build information (BUILDINFO)
+===================================================================
+
+Release coordinates
+-------------------------------------------------------------------
+Source commit      : eac468ca0649c6ba3802465154ebdc5a095f71bc
+Annotated tag      : v2.0 -> 97b436eac406b187238ebb928ec3026ffc98774a (dereferences to the commit above)
+Artifact branch    : dist/v2.0 (orphan branch; this file sits at its root)
+Remotes            : git@gitee.com:techwanderer/grovefs.git        (origin)
+                     git@github.com:TechWander/GroveFS.git         (github)
+Package / version  : grovefs 2.0.0 - the Cargo.toml version, i.e. exactly what
+                     `grovefs --version` and the MCP `serverInfo.version` print.
+                     The tag `v2.0` is the short form of the same release.
+Supersedes         : tag v1.0 / commit 1e19dff, whose crate still read 0.1.0 -
+                     that disagreement is why the version was aligned in 2.0.0.
+
+Build environment
+-------------------------------------------------------------------
+rustc              : 1.99.0 (b940084d7 2026-09-28), LLVM 23.1.1
+cargo              : 1.99.0 (5f94df478 2026-08-27)
+build host triple  : x86_64-unknown-linux-gnu
+host C toolchain   : gcc (Ubuntu 9.4.0-1ubuntu1~20.04.2) 9.4.0
+host binutils      : GNU ld 2.34, GNU strip 2.34
+cross toolchains   : aarch64-linux-gnu-gcc 9.4.0, arm-linux-gnueabihf-gcc 9.4.0,
+                     aarch64-linux-gnu-strip / arm-linux-gnueabihf-strip 2.34
+musl on host       : musl-tools 1.1.24-1; `musl-gcc` is a wrapper that runs the
+                     host cc with -specs /usr/lib/x86_64-linux-musl/musl-gcc.specs.
+                     No musl version is claimed for the resulting binary: the
+                     linked libc.a exposes no version string (checked in both the
+                     distro archive and rust-std's self-contained directory).
+glibc on host      : 2.31 (Ubuntu GLIBC 2.31-0ubuntu9.18)
+OS / kernel        : Ubuntu 20.04 (Focal) / 5.4.0-216-generic x86_64
+Release profile    : opt-level = 3, lto = true, codegen-units = 1  ([profile.release])
+Build flags        : --release --locked --bin grovefs, one CARGO_TARGET_DIR per
+                     target so the four links cannot interfere.
+Features           : crate defaults, i.e. `native` + `web` (see the note at the
+                     bottom of "Artifacts").
+Post-processing    : strip, using the binutils matching each target.
+
+Linker, read off the artifacts rather than off the host (`readelf -p .comment`):
+  x86_64-gnu   : "Linker: LLD 23.1.1" - rust-lld, the default for this target in
+                 rustc 1.99, not GNU ld.
+  x86_64-musl  : no linker .comment entry; static link, see below.
+  aarch64-gnu,
+  armv7        : no linker .comment entry; linked through the cross gcc driver
+                 named in "Reproduction".
+  (v1.0's BUILDINFO wrote "GNU ld 2.34" here, which was a `ld -v` reading of the
+   build host rather than a property of the artifact. From v2.0 the linker line
+   is derived from the binary itself.)
+
+Artifacts
+-------------------------------------------------------------------
+Four tarballs, one per target. The tarball is the published unit; the branch does
+not also carry loose copies of the binaries, which would double its size for no
+gain (the same bytes are one `tar xzf` away):
+
+  grovefs-v2.0-linux-x86_64-gnu.tar.gz        x86_64-unknown-linux-gnu
+  grovefs-v2.0-linux-x86_64-musl.tar.gz       x86_64-unknown-linux-musl
+  grovefs-v2.0-linux-aarch64-gnu.tar.gz       aarch64-unknown-linux-gnu
+  grovefs-v2.0-linux-armv7-gnueabihf.tar.gz   armv7-unknown-linux-gnueabihf
+
+Each tarball unpacks into one directory that holds the binary as `grovefs`:
+
+  tar xzf grovefs-v2.0-linux-aarch64-gnu.tar.gz
+  ./grovefs-v2.0-linux-aarch64-gnu/grovefs --version   ->  grovefs 2.0.0
+
+The directory-per-target layout is deliberate: v1.0 shipped a single bare `grovefs`
+inside its tarball, which silently overwrites the previous one as soon as a second
+architecture is extracted into the same directory.
+
+Measured properties (readelf/file on the shipped bytes):
+
+  target          bytes      ELF / linkage
+  x86_64-gnu      9228048    ELF 64-bit, dynamically linked, interp
+                             /lib64/ld-linux-x86-64.so.2, "for GNU/Linux 3.2.0"
+                             DT_NEEDED: libgcc_s libpthread libm libdl libc
+  x86_64-musl     9372448    ELF 64-bit, no DT_NEEDED, no PT_INTERP  -> static
+                             ("dynamically linked" in file(1) output is the
+                             ET_DYN-type wording; there is nothing to resolve)
+  aarch64-gnu     8070664    ELF 64-bit ARM aarch64, interp
+                             /lib/ld-linux-aarch64.so.1, "for GNU/Linux 3.7.0"
+                             DT_NEEDED: libgcc_s libpthread libm libdl libc
+                             ld-linux-aarch64.so.1
+  armv7-gnueabihf 7778628    ELF 32-bit ARM EABI5 (hard float), interp
+                             /lib/ld-linux-armhf.so.3, "for GNU/Linux 3.2.0"
+                             DT_NEEDED: libgcc_s libpthread libm libdl libc
+                             ld-linux-armhf.so.3
+
+No artifact links libfuse. The FUSE client is the in-tree Rust `fuser`
+implementation, so no libfuse development package is needed at build time and no
+libfuse shared object is needed at run time.
+
+SHA-256 of every file in this branch is in SHA256SUMS.txt at the branch root.
+
+Feature build note: these binaries are built with the crate's default features.
+The experimental treedb metadata backend sits behind the optional `treedb` cargo
+feature and is therefore NOT compiled into them - `grovefs meta-server
+--meta-store treedb://...` answers, in the shipped binary:
+"error: `treedb://...` is not a --meta-store scheme this build serves".
+The `treedb` backend (and the PG scheme) reachable in these artifacts: SQLite via
+--meta-dir, PostgreSQL via --meta-store postgres://. To get the treedb engine
+path, build the crate with `--features treedb`.
+
+Runtime compatibility
+-------------------------------------------------------------------
+glibc builds (x86_64-gnu, aarch64-gnu, armv7):
+  The highest GLIBC_* symbol version referenced by each of the three is
+  GLIBC_2.30 (`objdump -T | grep -o 'GLIBC_[0-9.]*' | sort -u -V`), so the
+  requirement is glibc >= 2.30. They were built on glibc 2.31; older systems -
+  CentOS 7 with glibc 2.17 is the common one - cannot run them and have to build
+  from source.
+  Kernel ABI floor recorded in the ELF: 3.2.0 for x86_64 and armv7, 3.7.0 for
+  aarch64.
+  FUSE mounting also needs the distribution's setuid helper fusermount(3)
+  (package `fuse3`, the binary alone is enough) unless the process holds
+  CAP_SYS_ADMIN and can call mount(2) directly. Apart from glibc there is no
+  other runtime dependency.
+musl build (x86_64-musl):
+  Fully static - zero DT_NEEDED entries and no PT_INTERP. It runs on any x86_64
+  Linux regardless of the host libc, which is what makes it useful on
+  non-glibc/older bases; the fusermount(3) remark above still applies to the
+  mount path.
+armv7-unknown-linux-gnueabihf:
+  Hard-float EABI5 (armhf). Needs ARMv7 with VFPv3 - Raspberry Pi 2/3/4 running
+  a 32-bit OS, and most ARMv7 single-board computers. Soft-float users and
+  ARMv5/ARMv6 hosts must build from source.
+aarch64-unknown-linux-musl is deliberately absent from v2.0:
+  This build host has no musl C cross-compiler for aarch64, and the dependency
+  graph contains C code (rusqlite's bundled SQLite) that must be compiled by a
+  matching cc. Reusing the glibc aarch64-linux-gnu-gcc to compile objects that
+  are then linked against a musl libc.a would produce a binary whose ABI cannot
+  be argued for, and there is no qemu-aarch64 here to falsify it either. The
+  target was left out rather than published unproven; adding it needs a real musl
+  cross toolchain (musl-cross-make, cross, or a container image) and is tracked
+  separately.
+
+Diagnosability
+-------------------------------------------------------------------
+strip removes only .symtab/.strtab. Panic messages still carry their source file
+and line, because those are compile-time string literals: 371-372 `src/*.rs`
+references remain in each stripped artifact (`strings -a <bin> | grep -c
+'src/.*\.rs'`: 372 / 372 / 372 / 371 for x86_64-gnu, x86_64-musl, aarch64-gnu,
+armv7). Production crash logs therefore still point at a source location.
+For symbolised backtraces, rebuild the same commit without strip; no unstripped
+binary is archived here on purpose.
+
+Reproduction
+-------------------------------------------------------------------
+git fetch <remote> refs/tags/v2.0:refs/tags/v2.0
+git checkout 'v2.0^{commit}'
+
+  x86_64-gnu:
+    cargo build --release --locked --bin grovefs --target x86_64-unknown-linux-gnu
+  x86_64-musl:
+    cargo build --release --locked --bin grovefs --target x86_64-unknown-linux-musl
+  aarch64-gnu:
+    env CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+        CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
+        AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
+    cargo build --release --locked --bin grovefs --target aarch64-unknown-linux-gnu
+  armv7:
+    env CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc \
+        CC_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-gcc \
+        AR_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-ar \
+    cargo build --release --locked --bin grovefs --target armv7-unknown-linux-gnueabihf
+
+then, with the binutils matching the target (host `strip` refuses foreign-arch
+ELFs - "Unable to recognise the format" - which is why each target is stripped by
+its own tool):
+
+  <target->strip -o grovefs-v2.0-linux-<arch> \
+      <target-dir>/<triple>/release/grovefs
+  tar --owner=0 --group=0 --numeric-owner -czf grovefs-v2.0-linux-<arch>.tar.gz \
+      grovefs-v2.0-linux-<arch>/grovefs
+
+The cross targets additionally need the matching rust-std component
+(`rustup target add aarch64-unknown-linux-gnu armv7-unknown-linux-gnueabihf
+x86_64-unknown-linux-musl`). `--locked` pins the graph to Cargo.lock, so a
+reproduction differs only through toolchain versions. Byte-identical output
+requires the same rustc/binutils (the BuildID embeds an environment fingerprint);
+functional equivalence requires only the source commit.
+
+What is in this release
+-------------------------------------------------------------------
+204 commits between v1.0 (2026-11-09) and this release (2026-12-03). The complete
+list is the `[2.0.0]` section of CHANGELOG.md at the tag, which is also verbatim
+the body of the GitHub Release. The headline items:
+
+1. Manager-based mount bootstrap. `grovefs mount` no longer takes service
+   addresses; it resolves both coordinates from one signed roster published by
+   the manager, so two mounts of a view cannot dial different clusters.
+2. Web console `grovefs web`: a gateway in front of `meta-server
+   --control-listen` with a Vue 3 + TypeScript + Vite single-page front end,
+   five pages, account/API-key store, bilingual UI.
+3. MCP governance interface `grovefs mcp`, covering six deployment shapes,
+   including remote governance through --control-server and the treedb + shared
+   PostgreSQL control plane through --control-plane.
+4. Experimental treedb metadata backend behind the `treedb` cargo feature
+   (multi-instance routing with least-load placement, hardlinks through the
+   engine's Link op, ReadDirPlus, instance registry, engine link encrypted by
+   default at engine pin v0.10.0). Not in these default-feature binaries - see
+   the feature build note above.
+5. PostgreSQL managed instance registry with view placement and `view move`, plus
+   the `storage.*` governance face.
+6. Data-Access Capability: the data server binds object access to the admission
+   decision made by the real meta-server, so a rogue meta-server cannot reuse a
+   legitimate data server.
+7. Authentication on the HA entry points (M_PING / M_PUSH / M_FORWARD demand the
+   pre-shared key before any state is touched).
+8. A 32-bit ARM compile fix in `statvfs` (FsStat was assembled on the assumption
+   that `c_ulong` is 64 bit). Without it there would be no armv7 artifact; the
+   bug had survived every previous build because CI only ran x86_64.
+
+Verification record (executed at eac468ca0649c6ba3802465154ebdc5a095f71bc)
+-------------------------------------------------------------------
+The build, lint and unit-test checks below were run in a detached git worktree
+checked out at this exact commit, not in the shared development worktree, which at
+release time carried uncommitted edits from a parallel session (a treedb
+dependency-pin bump). Those edits cannot change a default-feature binary, but
+release evidence should still come from the tagged tree itself. Where a check
+instead ran in the development worktree, its line says so.
+
+cargo clippy --all-targets --locked -- -D warnings : clean with the default feature
+    set, and clean with --features treedb
+cargo test --release --lib --locked                 : 387 passed, 0 failed, 1 ignored
+skills/grovefs-docs/scripts/doccheck.sh             : EXIT=0 - 46 suites, 1883
+    assertions, zero documentation drift. This one ran in the development
+    worktree: the checker reconciles the documentation surface against the
+    untracked board logs under .build-bin/logs/, and neither the documentation nor
+    those logs were part of the parallel session's uncommitted edit.
+provenance of the shipped bytes                    : rebuilding x86_64-gnu in that
+    worktree with the command below, then stripping it, produced a file
+    byte-identical to the member of grovefs-v2.0-linux-x86_64-gnu.tar.gz
+    (`cmp -s` reports no difference, 9228048 bytes both) - the artifact traces to
+    this commit, not merely to a similar tree.
+    Reproducibility nuance found while checking this: the flag matters, not just
+    the tree. `cargo build --release` without `--target` at the same commit yields
+    a different binary (9229936 bytes, different BuildID) from
+    `--target x86_64-unknown-linux-gnu`, which is what these artifacts are. So
+    reproduce with the explicit --target; v1.0's BUILDINFO recipe (a bare
+    `cargo build --release`) does not reproduce the v2.0 bytes and should not be
+    expected to.
+file(1) / readelf                                   : expected ELF machine,
+    interpreter and DT_NEEDED set for all four artifacts (table above)
+x86_64-gnu and x86_64-musl                          : executed on the build host,
+    `--version` -> `grovefs 2.0.0`; `--help` lists mount, meta-server,
+    data-server, manager, view, import, layout, gc, web and mcp
+default-feature treedb answer                       : `grovefs meta-server
+    --meta-store treedb://127.0.0.1:1 --listen ...` in the shipped binary refuses
+    with "is not a --meta-store scheme this build serves", confirming the feature
+    note above from the artifact rather than from the manifest
+aarch64-gnu and armv7-gnueabihf                     : NOT executed. This host has
+    neither qemu-aarch64 nor qemu-arm. They are attested by ELF machine,
+    interpreter path, DT_NEEDED set and the embedded version literal only
+    (`grep -a -o '.\{0,24\}2\.0\.0.\{0,24\}'` shows the same
+    "GroveFS view governance2.0.0..." rodata run as in the x86_64 builds).
+    Treat the first run on real hardware as untested ground, and check
+    `sha256sum -c SHA256SUMS.txt` before doing anything with them.
+GitHub Actions                                      : the CI workflow run for this
+    commit is the gate for tagging; see the Actions tab of the repository.
