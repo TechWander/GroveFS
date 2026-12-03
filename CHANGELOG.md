@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- Engine dependency pin raised `v0.10.0` -> `v2.0.0`. This is not a protocol generation
+  step: both tags report `PROTOCOL_VERSION` 9 and `SNAP_VERSION` 4, so an existing
+  engine data dir opens under either without `treedb-migrate`. What the move buys is
+  the 11 `fix()` commits in between — mirrored audit flush reaching the replica at all
+  four break points, key rotation upserting the mirrored auth row, three engine
+  accounting corrections, a frame-completeness check that reads the payload, online
+  backup trimming its last batch, an un-swallowed snapshot-seal fsync error and RAII
+  guards on the epoll fds. The binaries published under tag `v2.0` were built against
+  `v0.10.0`, which is why the `[2.0.0]` section below still names that pin.
+
 ## [2.0.0] - 2026-12-03
 
 Release point: tag `v2.0`, 204 commits after `v1.0`. Prebuilt Linux binaries for
@@ -21,7 +32,7 @@ and `armv7-unknown-linux-gnueabihf` are published on the `dist/v2.0` orphan bran
 - Manager-based mount bootstrap: `grovefs mount` no longer takes service addresses, it resolves coordinates from the manager roster (`GROVEFS_MANAGER` / `GROVEFS_ROSTER_KEY_FILE` are still honoured as an entry point).
 - Web console `grovefs web`: a separate gateway process in front of `meta-server --control-listen` with a Vue 3 + TypeScript + Vite front end, five pages, account/API-key store, bilingual UI and a light default theme.
 - MCP governance interface (`grovefs mcp`), covering six deployment shapes including remote governance through `--control-server` and the treedb + shared-PG control plane through `--control-plane`.
-- Experimental treedb metadata backend (`--meta-store treedb://host:port`, cargo feature `treedb`, off by default): multi-instance routing with least-load placement, hardlinks through the engine's `Link` op, `ReadDirPlus` readdir, instance registry managed from the web console, and the meta-server-to-engine link encrypted by default at engine pin `v2.0.0`.
+- Experimental treedb metadata backend (`--meta-store treedb://host:port`, cargo feature `treedb`, off by default): multi-instance routing with least-load placement, hardlinks through the engine's `Link` op, `ReadDirPlus` readdir, instance registry managed from the web console, and the meta-server-to-engine link encrypted by default at engine pin `v0.10.0`.
 - PostgreSQL managed instance registry with view placement and `view move`, plus the `storage.*` governance face.
 - Data-Access Capability: the data server now binds object access to the admission decision made by the real meta-server, so a rogue meta-server cannot reuse a legitimate data-server.
 - Authentication on the high-availability entry points (`M_PING` / `M_PUSH` / `M_FORWARD` require the pre-shared key before any state is touched).
