@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-13
+
 ### Changed
 - Engine dependency pin raised `v0.10.0` -> `v2.0.0`. This is not a protocol generation
   step: both tags report `PROTOCOL_VERSION` 9 and `SNAP_VERSION` 4, so an existing
