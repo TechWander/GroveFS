@@ -1,0 +1,6 @@
+0f3d9e4d862c30de827acaf1a0e1bb5ac17ffcab21895d14ca10880b2cd63f2b  README.md
+a91742c931f28507a5d41b04e88455d7128b139ac731b8c2830d42ca0d226d03  BUILDINFO.txt
+0f4383c04f016434dbf3cdda1359cd1b9619187cb9fda0551ec8eaa22c87c6db  dist/grovefs-v2.0.1-linux-aarch64-gnu.tar.gz
+2d4212cada9e69c3fefc4b2c8537f8022fd9fd312758e666e5fbcf24acdc6f4f  dist/grovefs-v2.0.1-linux-armv7-gnueabihf.tar.gz
+2fedfb0295b9d678cdee54a6749126646422f14ee03451c88c87c5ff6de4364c  dist/grovefs-v2.0.1-linux-x86_64-gnu.tar.gz
+c2869a80c11cfb3f25dcfd2d33d4d80fdf5523497c824ac0741987d111ef883d  dist/grovefs-v2.0.1-linux-x86_64-musl.tar.gz
