@@ -13,11 +13,11 @@
 [![GitHub stars](https://img.shields.io/github/stars/TechWander/GroveFS?style=social)](https://github.com/TechWander/GroveFS/stargazers)
 [![Gitee stars](https://img.shields.io/gitee/stars/techwanderer/grovefs?style=social)](https://gitee.com/techwanderer/grovefs/stargazers)
 
-[English](README.en.md) · [使用手册](USAGE.md) · [部署指南](docs/deploy.html) · [更新记录](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md) · [Releases](https://github.com/TechWander/GroveFS/releases)
+[中文](README.zh.md) · [User Guide](USAGE.en.md) · [Deployment Guide](docs/deploy.html) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Releases](https://github.com/TechWander/GroveFS/releases)
 
-> **给 AI Agent 和多租户应用一棵真正隔离、可以像本地目录一样使用的文件系统。**
+> **A genuinely isolated filesystem for AI agents and multi-tenant applications, mounted like a local directory.**
 
-GroveFS 是一个用户视图分布式文件系统：文件字节由 data-server 统一管理，每个用户或 Agent 通过自己的 API key 挂载一棵独立目录树。上层应用继续使用熟悉的 POSIX 调用，无需改造代码，也不必依赖 NFS。元数据可选用内嵌 SQLite、PostgreSQL，或实验性的 treedb 后端；同一套二进制可以从单机开发平滑扩展到多机部署。
+GroveFS is a user-view distributed filesystem. File bytes are managed by data-servers, while each user or agent mounts an independent directory tree through its own API key. Existing applications keep using familiar POSIX calls, so there is no application rewrite and no dependency on NFS. Metadata can live in embedded SQLite, PostgreSQL, or the experimental treedb backend, and the same binary scales from a single development machine to a multi-node deployment.
 
 ```text
 $ grovefs mount --view team --mountpoint /mnt/team --manager 10.0.0.5:50055 \
@@ -28,122 +28,122 @@ $ cat /mnt/team/docs/readme.txt
 hello from GroveFS
 ```
 
-## 为什么选择 GroveFS
+## Why GroveFS
 
-- **单机即用，多机不改码**：manager、meta-server、data-server 可以同机运行，也可以拆到多台机器；客户端始终使用同一条 `grovefs mount`。
-- **用户视图隔离**：每个基视图是一棵独立目录树；API key 还能绑定视图、只读权限、归属、备注和 TTL。
-- **FUSE 对上层透明**：现有 shell、Python、构建工具和 Agent 运行时继续使用 `open`、`read`、`rename`、`flock` 等 POSIX 语义。
-- **一份数据，多种形状**：派生视图提供只读透镜，别名隐藏真实存储名，fork 共享字节但拥有独立结构，挂载级 layout 还能按客户端裁剪目录。
-- **运维能力完整**：独立 Web 管理台、审计日志、跨客户端失效推送、分布式锁、SQLite 主备 HA、多 meta-server 分片和 PostgreSQL 连接池弹性。
-- **Agent 原生入口**：MCP 以 stdio JSON-RPC 暴露 10 个视图治理工具，让 Agent 在不接触数据库的前提下管理视图。
+- **One machine to many, without code changes**: manager, meta-server, and data-server can run together on one host or spread across many; clients keep using the same `grovefs mount` command.
+- **User-view isolation**: every base view is an independent directory tree, and API keys can be bound to a view, read-only mode, owner, note, and TTL.
+- **Transparent FUSE mounting**: shells, Python programs, build tools, and agent runtimes keep using POSIX operations such as `open`, `read`, `rename`, and `flock`.
+- **One dataset, many shapes**: derived views provide read-only lenses, aliases hide storage names, forks share bytes while owning their structure, and per-mount layouts reshape what each client sees.
+- **Operational building blocks**: a standalone web console, audit logs, cross-client invalidation, distributed locks, SQLite primary/standby HA, multi-meta-server sharding, and elastic PostgreSQL pools.
+- **Agent-native governance**: MCP exposes 10 view-management tools over stdio JSON-RPC, letting agents manage views without touching the database.
 
-## 适用场景
+## Where it fits
 
-- **AI Agent 沙箱**：为每个任务或租户发放独立视图和可撤销 key，Agent 像操作本地目录一样读写数据。
-- **多租户存储**：把共享字节、权限边界和目录呈现分开，适合构建团队空间、项目存储和按用户隔离的网盘后端。
-- **个人云盘与自建存储**：通过 FUSE 挂载现有设备，用 Web 管理台完成密钥、授权和审计。
-- **传统工具链接入**：让备份、索引、数据分析和构建脚本继续使用标准文件 API。
+- **AI agent sandboxes**: give each task or tenant its own view and revocable key while the agent works with ordinary filesystem calls.
+- **Multi-tenant storage**: separate shared bytes, permission boundaries, and directory presentation for team spaces, project storage, and user-isolated cloud drives.
+- **Personal cloud and self-hosted storage**: mount existing devices through FUSE and manage keys, grants, and audit trails in the web console.
+- **A drop-in backend for existing tools**: let backup, indexing, analytics, and build scripts keep using standard file APIs.
 
-## 架构一图读懂
+## Architecture at a glance
 
-### 进程边界与示例端口
+### Process boundaries and example ports
 
-下列端口是本文统一使用的**示例端口**，命令中均显式指定；它们不是不可更改的协议常量。
+The ports below are **example ports** used consistently in this README. They are explicitly configured in the commands and are not immutable protocol constants.
 
-| 进程 | 核心职责 | 是否在文件 IO 路径上 | 示例端口 |
+| Process | Core responsibility | On the file IO path | Example port |
 | --- | --- | --- | --- |
-| `manager` | 声明部署拓扑、接收节点注册、签发签名 roster | 否，仅挂载引导 | `50055` |
-| `meta-server` | 权威目录树、inode、锁、视图定义、密钥、审计 | 是，元数据 RPC | 挂载面 `50110`；可选控制面 `50111` |
-| `data-server` | 文件字节、对象块、条带成员 | 是，数据 RPC | `50100` |
-| `mount` | FUSE 客户端；解析 roster 后直连 meta/data | 是，客户端进程 | 无监听端口 |
-| `web` | 独立 HTTP 管理台；转发治理请求到 meta-server 控制面 | 否 | `8787` |
-| PostgreSQL | 可选的元数据与控制面后端 | 不适用 | `5432` |
+| `manager` | Declare deployment topology, accept node registrations, issue signed rosters | No; mount bootstrap only | `50055` |
+| `meta-server` | Authoritative directory trees, inodes, locks, view definitions, keys, audit | Yes; metadata RPC | Mount plane `50110`; optional control plane `50111` |
+| `data-server` | File bytes, object chunks, stripe members | Yes; data RPC | `50100` |
+| `mount` | FUSE client; resolves a roster and connects directly to meta/data | Yes; client process | No listening port |
+| `web` | Standalone HTTP console; forwards governance requests to the meta-server control plane | No | `8787` |
+| PostgreSQL | Optional metadata and control-plane backend | Not applicable | `5432` |
 
-roster 是 manager 签发的部署成员清单，包含 meta/data 地址、epoch 和有效期；客户端使用 roster key 验签。
+A roster is a manager-signed deployment membership document containing meta/data addresses, an epoch, and an expiry; clients use the roster key to verify it.
 
-![挂载引导流程：客户端向 manager 请求签名 roster，再直连 meta-server 与 data-server](assets/mount-bootstrap.svg)
+![Mount bootstrap: the client requests a signed roster from manager, then connects directly to meta-server and data-server](assets/mount-bootstrap-en.svg)
 
-关键点：manager 只参与挂载引导，不代理文件读写；已经建立的挂载不会因 manager 重启或宕机而中断，但新挂载会 fail-closed。
+Key point: manager participates only in mount bootstrap and never proxies file reads or writes. A manager restart or outage does not interrupt an established mount, but new mounts fail closed.
 
-### 单机开发拓扑
+### Single-host development topology
 
-单机档仍然是四个独立进程：manager 只负责挂载引导，meta-server 管理权威元数据，data-server 管理字节，mount 通过 FUSE 向应用呈现目录树。
+The single-host tier still runs four independent processes: manager handles mount bootstrap only, meta-server owns authoritative metadata, data-server owns bytes, and mount presents the directory tree to applications through FUSE.
 
-![单机开发拓扑：manager、meta-server、data-server 与 mount 四个进程运行在同一台 Linux 主机](assets/topology-single-host.svg)
+![Single-host development topology: manager, meta-server, data-server, and mount run as four processes on one Linux host](assets/topology-single-host-en.svg)
 
-### 元数据部署形态
+### Metadata deployment shapes
 
-前三种形态回答“一个 meta-server 的视图树与控制面分别落在哪里”；形态 4–6 是多 meta-server 分片的三个后端变体。形态 5 和形态 6 是形态 4 的后端变体，三者共同点是“多 meta-server + 分片”。六种形态共享同一套客户端协议与挂载命令，差异只在服务端拓扑、树后端和控制面落点。
+Shapes 1–3 describe where one meta-server keeps its view trees and control plane. Shapes 4–6 are the three backend variants of multi-meta-server sharding. Shapes 5 and 6 are backend variants of Shape 4; all three share “multiple meta-servers + sharding.” All six shapes use the same client protocol and mount command, and differ only in server topology, tree backend, and control-plane location.
 
-| # | 形态 | 视图树落点 | 控制面落点 | 证据 / 状态 | 图示重点 |
+| # | Shape | View-tree location | Control-plane location | Evidence / status | Diagram focus |
 | --- | --- | --- | --- | --- | --- |
-| 1 | SQLite 单机/分布式 | 各 meta-server 本地 `<meta-dir>/meta/<view>/<view>.db` | 同一 `<meta-dir>/meta/_control/` 三件套，与视图树并列 | 源码横幅 `one db file per view under <base>/meta/`；快速上手实测 | 单机或少量进程同机，SQLite 文件并列 |
-| 2 | PG 单 meta-server | PostgreSQL；每视图一个 `grovefs_v_<hex>` schema | 同一个 PG 实例的 `grovefs_control`（基础 6 表） | 源码横幅 `one schema per view in PostgreSQL; <base> holds no trees` | 一个 meta-server 连一个 PG；树与控制面同库 |
-| 3 | treedb 单 meta-server | treedb 引擎；`--meta-store treedb://host:port` | 本地 SQLite `<meta-dir>/meta/_control/`；`.layout` 定义也留本地 | 实验性；`StoreKind::Treedb.control_uri()` 返回 `None`；状态行 `treedb serves trees, not accounts` | 树在引擎，控制面在本地 |
-| 4 | 多 meta-server 分片（SQLite 后端） | 各 meta-server 各自本地 SQLite | 必须共享 PostgreSQL `grovefs_control`；`meta_placement` 决定 home | ADR-0006 + `tests/shard_routing.rs` e2e；实读 `meta_placement` | 多 meta-server + 共享 PG + 放置表 |
-| 5 | 多 meta-server 分片（PG 后端） | 同一个 PG 实例内的不同 per-view schema | 同一个 PG 实例的 `grovefs_control`；`meta_placement` 决定 home | ADR-0006 + `tests/shard_routing.rs` e2e；`--shard-ring` 指向同一 URI | 多 meta-server 按 home 行服务；树与控制面同库 |
-| 6 | 多 meta-server 分片（treedb 后端） | 多台 treedb 引擎；逗号列表 `--meta-store treedb://a,b,...` | 必须共享 PostgreSQL `grovefs_control`；不能各用本地 SQLite | 实验性/文档推导：ADR-0004 + ADR-0006 组合；未声称专项 e2e | 多 meta-server + 共享 PG + treedb 引擎池 |
+| 1 | SQLite single-host / distributed | Local to each meta-server: `<meta-dir>/meta/<view>/<view>.db` | The same local `<meta-dir>/meta/_control/` trio, beside the view trees | Source banner `one db file per view under <base>/meta/`; quick-start run | One host or a few processes; SQLite files side by side |
+| 2 | PostgreSQL, one meta-server | PostgreSQL; one `grovefs_v_<hex>` schema per view | `grovefs_control` in the same PostgreSQL instance (6 base tables) | Source banner `one schema per view in PostgreSQL; <base> holds no trees` | One meta-server connects to one PostgreSQL instance; trees and control plane share the database |
+| 3 | treedb, one meta-server | treedb engine; `--meta-store treedb://host:port` | Local SQLite under `<meta-dir>/meta/_control/`; `.layout` definitions also stay local | Experimental; `StoreKind::Treedb.control_uri()` returns `None`; status line `treedb serves trees, not accounts` | Trees in the engine, control plane on local disk |
+| 4 | Multi-meta-server sharding, SQLite backend | Local SQLite on each meta-server | Requires shared PostgreSQL `grovefs_control`; `meta_placement` decides the home | ADR-0006 + `tests/shard_routing.rs` e2e; reads `meta_placement` directly | Multiple meta-servers + shared PostgreSQL + placement table |
+| 5 | Multi-meta-server sharding, PostgreSQL backend | Different per-view schemas in the same PostgreSQL instance | `grovefs_control` in the same PostgreSQL instance; `meta_placement` decides the home | ADR-0006 + `tests/shard_routing.rs` e2e; `--shard-ring` points to the same URI | Meta-servers serve by home row; trees and control plane share the database |
+| 6 | Multi-meta-server sharding, treedb backend | Multiple treedb engines; comma-list `--meta-store treedb://a,b,...` | Requires shared PostgreSQL `grovefs_control`; per-node local SQLite is not supported | Experimental / documentation-derived: ADR-0004 + ADR-0006 combination; no dedicated e2e claimed | Multiple meta-servers + shared PostgreSQL + treedb engine pool |
 
-PG 基础控制面的 6 张表是 `api_keys`、`mcp_calls`、`view_defs`、`web_accounts`、`web_grants`、`view_placement`；启用多 meta-server 分片后，再增加 `meta_placement`。`view_placement` 记录 PG 视图树落在哪台 PG 实例，`meta_placement` 记录哪个 meta-server 进程服务该视图；两者回答不同问题。
+The six base PostgreSQL control-plane tables are `api_keys`, `mcp_calls`, `view_defs`, `web_accounts`, `web_grants`, and `view_placement`; multi-meta-server sharding adds `meta_placement`. `view_placement` records which PostgreSQL instance holds a view tree, while `meta_placement` records which meta-server process serves that view. They answer different questions.
 
-> **形态 6 的事实边界。** “多 meta-server + treedb + 各自本地 SQLite 控制面”不是当前支持形状。`--shard-ring` 要求所有实例读取同一张 PostgreSQL 放置表，因此 treedb 分片也必须额外提供 `--control-plane postgres://…`；treedb 只改变视图树落点，不改变控制面约束。
+> **Shape 6 fact boundary.** “Multiple meta-servers + treedb + a separate local SQLite control plane on each node” is not a currently supported shape. `--shard-ring` requires every instance to read the same PostgreSQL placement table, so treedb sharding must also provide `--control-plane postgres://…`. treedb changes only where view trees live; it does not relax the control-plane requirement.
 
-> **`grovefs mcp` 对六形态的覆盖。** 形态 1、2、3、5、6 均可对称用 `grovefs mcp`（分别落进 `FileControlStore`/`PgControlStore`/`TreedbControlStore`；形态 6 的 treedb 引擎树 + 共享 PG 控制面由 `TreedbControlStore` 加 `--control-plane postgres://…` 折叠——定义面走共享 PG、树面走引擎，与 `meta-server --control-plane` 同语义）。形态 4——树摊在各节点本地 SQLite、必须靠 `--shard-ring` 跨进程路由才看得全——改用 `grovefs mcp --control-server host:port --api-key …` 挂到任一台 ring 成员的控制口，十工具里九个经服务端治理整环，只有要在本机开树的 `list_view_tree` 回落到 mount/du。逐形态启动式、PG 跨实例并集读树与 treedb 引擎多实例 vs 分片环的边界见 `docs/mcp_treedb.md` §6。
+> **`grovefs mcp` coverage across the six shapes.** Shapes 1, 2, 3, 5 and 6 can all use `grovefs mcp` symmetrically (landing in `FileControlStore`/`PgControlStore`/`TreedbControlStore`; shape 6's treedb engine trees plus a shared PG control plane fold into a `TreedbControlStore` given `--control-plane postgres://…` — definitions, keys and audit in the shared `grovefs_control`, trees in the engine, the same semantics as `meta-server --control-plane`). Only shape 4 — trees spread over each node's local SQLite, seen in full only by routing across meta-server processes with `--shard-ring` — has no single store for a stdio MCP process to bind, so it governs through `grovefs mcp --control-server host:port --api-key …`: the session attaches to any one ring member's `meta-server --control-listen`, which sees the whole ring, so nine of the ten tools work over the wire (only `list_view_tree`, which opens a tree on the local machine, falls back to mount/du). Per-shape startup commands, the PG cross-instance union tree read, and the treedb engine-multi-instance vs shard-ring boundary are in `docs/mcp_treedb.md` §6.
 
-#### 形态 1：SQLite 单机/分布式
+#### Shape 1: SQLite single-host / distributed
 
-![形态 1：一个 meta-server 将视图 SQLite 文件与本地控制面文件并列存放](assets/topology-shape1-sqlite.svg)
+![Shape 1: one meta-server keeps per-view SQLite tree files beside the local control-plane files](assets/topology-shape1-sqlite.svg)
 
-树与控制面同在本机 SQLite，文件并列，零外部数据库。
+Trees and the control plane share one local SQLite layout, with no external database.
 
-#### 形态 2：PG 单 meta-server
+#### Shape 2: PostgreSQL, one meta-server
 
-![形态 2：一个 meta-server 将每视图 schema 与 grovefs_control 放在同一个 PostgreSQL 实例](assets/topology-shape2-postgres.svg)
+![Shape 2: one meta-server keeps per-view schemas and grovefs_control in the same PostgreSQL instance](assets/topology-shape2-postgres.svg)
 
-一棵树一个 schema，控制面也在同一个 PG 实例。
+Each tree gets its own schema, and the control plane lives in the same PostgreSQL instance.
 
-#### 形态 3：treedb 单 meta-server
+#### Shape 3: treedb, one meta-server
 
-![形态 3：meta-server 将视图树写入 treedb 引擎，将控制面留在本地 SQLite](assets/topology-shape3-treedb.svg)
+![Shape 3: meta-server writes view trees to a treedb engine and keeps the control plane in local SQLite](assets/topology-shape3-treedb.svg)
 
-树在引擎，控制面在本地——两半物理分离。
+Trees in the engine, control plane on local disk—the two halves are physically separate.
 
-#### 形态 4：多 meta-server 分片（SQLite 后端）
+#### Shape 4: Multi-meta-server sharding, SQLite backend
 
-![形态 4：多个 meta-server 各持本地 SQLite 树，并共享 PostgreSQL meta_placement 控制面](assets/topology-shape4-sqlite-sharded.svg)
+![Shape 4: multiple meta-servers keep local SQLite trees and share the PostgreSQL meta_placement control plane](assets/topology-shape4-sqlite-sharded.svg)
 
-树各留本机，归属只认共享 PG 的一张放置表。
+Each tree stays on its own node, and ownership comes only from one placement table in shared PostgreSQL.
 
-#### 形态 5：多 meta-server 分片（PG 后端）
+#### Shape 5: Multi-meta-server sharding, PostgreSQL backend
 
-![形态 5：多个 meta-server 连接同一个 PostgreSQL，按 meta_placement 行服务不同视图 schema](assets/topology-shape5-postgres-sharded.svg)
+![Shape 5: multiple meta-servers connect to one PostgreSQL instance and serve different view schemas by meta_placement rows](assets/topology-shape5-postgres-sharded.svg)
 
-树与控制面同库，分片只改变谁服务哪个 schema。
+Trees and the control plane share one database; sharding changes only which meta-server serves each schema.
 
-#### 形态 6：多 meta-server 分片（treedb 后端）
+#### Shape 6: Multi-meta-server sharding, treedb backend
 
-![形态 6：多个 meta-server 共享 PostgreSQL 控制面，并将视图树分布在 treedb 引擎池](assets/topology-shape6-treedb-sharded.svg)
+![Shape 6: multiple meta-servers share a PostgreSQL control plane and distribute view trees across a treedb engine pool](assets/topology-shape6-treedb-sharded.svg)
 
-树在共享引擎池，路由与治理在共享 PG——控制面不能分藏。
+Trees live in the shared engine pool, while routing and governance stay in shared PostgreSQL—the control plane cannot be split across nodes.
 
-#### treedb 治理边界与多实例放置
+#### treedb governance boundaries and multi-instance placement
 
-- **离线 CLI 边界**：`view`、`refs`、`gc`（以及 `du`）带 `--meta-store treedb://…` 会被当场拒绝；治理必须走 `meta-server` 的远程控制面，支持远程治理的子命令使用 `--control-server`，而不是让 CLI 直接驱动引擎。例外：`--features treedb` 构建下 `grovefs mcp` 直接吃这串 URI——定义与密钥留本地控制目录、树面问引擎，与 meta-server 同语义（详见 `docs/mcp_treedb.md`）。
-- **新树放置**：逗号列表 `--meta-store treedb://a,b,...` 将新树放在“最闲的可写实例”。判据依次为可达且可写、树数最少、节点数最少、累计写 op 最少、serve set 顺序；名称哈希只在无法探测到可写引擎时兜底。
-- **已有树解析**：已存在的树不再重新计算放置，而是逐台查询引擎 `ListViews`，以引擎侧清单为准。
-- **证据边界**：treedb 单实例与多引擎放置有源码横幅和 ADR-0004 实测；多 meta-server × treedb 分片是 ADR-0004 与 ADR-0006 支持的组合，但本文不把它写成已有专项端到端实测。
+- **Offline CLI boundary**: `view`, `refs`, `gc` (and `du`) reject `--meta-store treedb://…` immediately. Governance must go through the meta-server remote control plane; subcommands that support remote governance use `--control-server`, rather than letting the CLI drive the engine directly. The exception: in a `--features treedb` build `grovefs mcp` takes that URI head-on — definitions and keys stay in the local control directory while the tree plane is asked of the engine, the same semantics as the meta-server (see `docs/mcp_treedb.md`).
+- **New-tree placement**: a comma-list such as `--meta-store treedb://a,b,...` places each new tree on the “least-loaded writable instance.” The ordered criteria are reachable and writable, fewest trees, fewest nodes, fewest cumulative write operations, then serve-set order. Name hashing is only a fallback when no writable engine can be probed.
+- **Existing-tree resolution**: existing trees are not re-placed. The server queries each engine's `ListViews`, and the engine-side listing is authoritative.
+- **Evidence boundary**: the single-instance treedb shape and multi-engine placement have source banners and ADR-0004 measurements. Multi-meta-server × treedb sharding is a combination supported by ADR-0004 and ADR-0006, but this README does not present it as a dedicated end-to-end measurement.
 
-## 5 分钟快速上手
+## Quick start in 5 minutes
 
-### 环境要求
+### Requirements
 
-- Linux，具备可用的 FUSE：`/dev/fuse` 存在，非 root 用户通常需要 `fusermount` 或 `fusermount3`。
-- Rust 稳定版工具链；SQLite 已 bundled，无需安装数据库或 `libfuse` 开发包。
-- 三个空闲端口：manager `50055`、meta-server 挂载面 `50110`、data-server `50100`。
+- Linux with working FUSE: `/dev/fuse` must exist, and non-root users normally need `fusermount` or `fusermount3`.
+- A stable Rust toolchain. SQLite is bundled, so no database or `libfuse` development package is required.
+- Three free ports: manager `50055`, meta-server mount plane `50110`, and data-server `50100`.
 
-> 从 [`v2.0`](https://github.com/TechWander/GroveFS/releases/tag/v2.0) 起 [Releases](https://github.com/TechWander/GroveFS/releases) 提供 Linux 预编译产物：x86_64（gnu 与 musl）、aarch64（gnu）、armv7（gnueabihf，硬浮点）；同一批文件也在 `dist/v2.0` 孤儿分支上，Gitee 侧可直接取。取用命令、SHA-256 与 glibc 下限见该分支的 `README.md` 与 `BUILDINFO.txt`。下面的快速上手仍走源码构建——改过代码后这条路径能直接复现；产物是按显式 target triple 定向构建的，与只跑 `cargo build --release` 的本机产物不是同一串字节。Gitee 用户可把克隆地址换成 `https://gitee.com/techwanderer/grovefs.git`。
+> Since [`v2.0`](https://github.com/TechWander/GroveFS/releases/tag/v2.0) the [Releases](https://github.com/TechWander/GroveFS/releases) page carries prebuilt Linux binaries: x86_64 (gnu and musl), aarch64 (gnu) and armv7 (gnueabihf, hard float); the same files also live on the `dist/v2.0` orphan branch, which is the convenient route from Gitee. That branch's `README.md` and `BUILDINFO.txt` give the fetch commands, the SHA-256 sums and the glibc floor. The quick start below still builds from source - after a code change that is the path you can reproduce directly; note the artifacts are built for an explicit target triple, which is not the same byte string as a plain host `cargo build --release`. Gitee users can replace the clone URL with `https://gitee.com/techwanderer/grovefs.git`.
 
-### 第 1 步：构建并设置路径
+### Step 1: build and set paths
 
 ```bash
 git clone https://github.com/TechWander/GroveFS.git
@@ -156,11 +156,11 @@ MNT="$HOME/grovefs-demo"
 mkdir -p "$BASE" "$MNT"
 ```
 
-预期：构建最后出现 ``Finished `release` profile [optimized] target(s)``；`$Y` 指向可执行文件，`$BASE` 与 `$MNT` 已创建。
+Expected: the build ends with ``Finished `release` profile [optimized] target(s)``; `$Y` points to the executable, and `$BASE` and `$MNT` exist.
 
-### 第 2 步：显式创建视图并启动 manager
+### Step 2: create the view explicitly and start manager
 
-挂载不会自动创建视图。先创建基视图，再声明拓扑并启动 manager；首次 `manager serve` 会生成 `join.key` 与 `roster.key`。
+Mounting never creates a view automatically. Create the base view first, then declare the topology and start manager. The first `manager serve` creates `join.key` and `roster.key`.
 
 ```bash
 $Y view --meta-dir "$BASE" create --view alice
@@ -172,7 +172,7 @@ $Y --home "$BASE" manager serve --listen 127.0.0.1:50055 \
   >"$BASE/manager.log" 2>&1 &
 MGR=$!
 
-# 等待 manager 生成密钥并开始监听
+# Wait until manager has generated its keys and started listening
 for _ in $(seq 1 50); do
   [ -f "$BASE/manager/join.key" ] && grep -q 'manager listening' "$BASE/manager.log" && break
   sleep 0.1
@@ -180,23 +180,23 @@ done
 grep 'manager listening' "$BASE/manager.log"
 ```
 
-预期输出：
+Expected output:
 
 ```text
 + created BASE view 'alice' at .../meta/alice/alice.db
 + deployment 'default' declared in .../manager/deployments.json
 ```
 
-`manager.log` 应包含：
+`manager.log` should contain:
 
 ```text
 manager listening on 127.0.0.1:50055 (host-readable state .../manager/deployments.json)
 manager: deployment 'default' (epoch 1) — meta [127.0.0.1:50110] data [127.0.0.1:50100]
 ```
 
-### 第 3 步：启动 meta-server 与 data-server
+### Step 3: start meta-server and data-server
 
-两个服务都通过 `--register-with` 向 manager 注册；`--advertise-addr` 必须与 `manager define` 中声明的地址一致。
+Both services register with manager through `--register-with`. Each `--advertise-addr` must exactly match the address declared by `manager define`.
 
 ```bash
 $Y meta-server --meta-dir "$BASE" --listen 127.0.0.1:50110 \
@@ -211,7 +211,7 @@ $Y data-server --data-dir "$BASE" --listen 127.0.0.1:50100 \
 DATA=$!
 ```
 
-`meta.log` 与 `data.log` 应分别包含：
+`meta.log` and `data.log` should contain:
 
 ```text
 meta-server listening on 127.0.0.1:50110 (base ..., role Primary)
@@ -219,7 +219,7 @@ meta-server: metadata backend sqlite — one db file per view under <base>/meta/
 data-server listening on 127.0.0.1:50100 (host ..., 1 data root, ...)
 ```
 
-### 第 4 步：确认注册状态
+### Step 4: verify registration
 
 ```bash
 sleep 2
@@ -227,9 +227,9 @@ $Y manager status --server 127.0.0.1:50055 \
   --join-key-file "$BASE/manager/join.key"
 ```
 
-预期：JSON 中 `default` 部署的 meta 与 data 节点都出现 `"registered": true`。若为 `false`，先检查服务日志、`--advertise-addr` 和 `--deployment` 是否与声明一致。
+Expected: the JSON shows `"registered": true` for both the meta and data nodes in the `default` deployment. If either is `false`, check the service logs, `--advertise-addr`, and `--deployment` against the declaration.
 
-### 第 5 步：挂载并用 POSIX 命令验证
+### Step 5: mount and verify with POSIX commands
 
 ```bash
 $Y mount --view alice --mountpoint "$MNT" \
@@ -243,7 +243,7 @@ mv "$MNT/hello.txt" "$MNT/renamed.txt"
 cat "$MNT/renamed.txt"
 ```
 
-预期输出：
+Expected output:
 
 ```text
 + manager 127.0.0.1:50055: deployment 'default' epoch 1 resolved meta [127.0.0.1:50110] data [127.0.0.1:50100] (signature verified, valid for 300s more)
@@ -253,55 +253,55 @@ hello from GroveFS
 hello from GroveFS
 ```
 
-### 第 6 步：卸载并停止演示服务
+### Step 6: unmount and stop the demo services
 
 ```bash
 $Y umount --mountpoint "$MNT"
 kill "$META" "$DATA" "$MGR" 2>/dev/null || true
 ```
 
-这只是回环地址上的无认证演示。对外开放前，请启用服务端 token 或 API key，并把管理台与数据面限制在受信网络内。
+This is an unauthenticated loopback demo. Before exposing the services, enable a server-side token or API key and restrict both the console and data plane to trusted networks.
 
-## 功能全景
+## Feature map
 
-| 能力 | 说明 |
+| Capability | Description |
 | --- | --- |
-| FUSE 挂载 | 通过 manager 签发的 roster 连接 meta-server 与 data-server，挂载后直接使用 POSIX 文件 API。 |
-| 四种视图 | `base` 是可写物理树；`derived` 是只读透镜；`alias` 是可写公开名；`fork` 是结构可写、内容只读的共享字节树。 |
-| 密钥与授权 | 铸造、列出、读取、轮换、撤销 key；支持视图绑定、只读切换、归属、备注、TTL，以及 Web 账号到基视图的授权。 |
-| 审计与可观测性 | 记录 key、MCP 和远程治理调用；支持保留策略、调用审计、容量统计和视图状态检查。 |
-| Web 管理台 | 独立 `grovefs web` 进程，五个核心管理页：总览、视图、密钥、账号与授权、审计；当前版本另有存储页。 |
-| 远程治理 | `meta-server --control-listen` 暴露管理面；运维人员使用 admin key 操作远端部署，无需接触数据库密码。 |
-| 多后端 | SQLite 零外部依赖；PostgreSQL 每视图一个 schema；treedb 为实验性独立引擎后端。 |
-| 高可用 | SQLite 支持 primary/standby、同步或异步复制以及 witness 仲裁；PostgreSQL 的元数据 HA、备份与 PITR 交给 PostgreSQL，data-server 字节仍需独立备份。 |
-| 分片与条带 | 多 meta-server 通过共享控制面和放置表分片；多 data-server 默认按 16 MiB 条带存储。两者是正交维度。 |
-| 连接池弹性 | PostgreSQL 每视图支持读写连接池、预热下限、突发上限和空闲回收；空闲视图引擎可自动驱逐。 |
-| 数据工具 | 零拷贝 import、`du` 容量统计、离线 GC、`refs rebuild`、`view stats`、`view export`/`import`、目录分页和 READDIRPLUS。 |
-| 一致性与锁 | 默认跨客户端失效推送、`flock`/`fcntl` advisory lock；需要零 TTL 和绕过页缓存时使用 `mount --no-cache`。 |
-| CLI 与 MCP | CLI 覆盖服务、挂载、视图、密钥、审计和数据工具；MCP 通过 stdio 暴露 10 个控制面工具，不挂载文件系统。 |
+| FUSE mounts | Resolve meta-server and data-server from a manager-signed roster, then use ordinary POSIX file APIs. |
+| Four view types | `base` is a writable physical tree; `derived` is a read-only lens; `alias` is a writable public name; `fork` is a byte-sharing tree with writable structure and read-only content. |
+| Keys and grants | Mint, list, read, rotate, and revoke keys with view binding, read-only mode, owner, note, TTL, and web-account delegation to base views. |
+| Audit and observability | Record key, MCP, and remote-governance calls; support retention policies, call audits, capacity reports, and view-state inspection. |
+| Web console | A standalone `grovefs web` process with five core pages: overview, views, keys, accounts and grants, and audit; the current build also has a Storage page. |
+| Remote governance | `meta-server --control-listen` exposes the management plane; operators use an admin key without database credentials. |
+| Multiple backends | SQLite needs no external database, PostgreSQL uses one schema per view, and treedb is an experimental standalone engine backend. |
+| High availability | SQLite supports primary/standby, sync or async replication, and witness arbitration; PostgreSQL handles metadata HA, backups, and PITR, while data-server bytes still need independent backups. |
+| Sharding and striping | Multiple meta-servers shard views through a shared control plane and placement table; multiple data-servers stripe bytes in 16 MiB chunks by default. These are orthogonal dimensions. |
+| Elastic pools | PostgreSQL per-view read/write pools support warm floors, burst ceilings, and idle reaping; idle view engines can be evicted automatically. |
+| Data tooling | Zero-copy import, `du` capacity reports, offline GC, `refs rebuild`, `view stats`, `view export`/`import`, directory pagination, and READDIRPLUS. |
+| Consistency and locks | Cross-client invalidation and `flock`/`fcntl` advisory locks by default; use `mount --no-cache` for zero TTL and page-cache bypass. |
+| CLI and MCP | The CLI covers services, mounts, views, keys, audit, and data tools; MCP exposes 10 control-plane tools over stdio without mounting a filesystem. |
 
-## Web 管理台
+## Web management console
 
-`grovefs web` 是独立进程，也是 `meta-server --control-listen` 控制面前的 HTTP 网关。它内嵌单页应用，提供总览、视图、密钥、账号与授权、审计五个核心管理页；当前版本另有“存储”页，用于查看存储引擎与容量状态。
+`grovefs web` is a standalone process and an HTTP gateway in front of the `meta-server --control-listen` control plane. It embeds a single-page application with five core management pages: Overview, Views, Keys, Accounts and Grants, and Audit. The current build also includes a Storage page for engine and capacity status.
 
-web 进程不替代 meta-server，也不直接持有数据库凭据。它持一把 `admin` scope 的控制面 key，把浏览器会话翻译为控制面可识别的 `account` / `ip`；meta-server 每次请求重读账号并执行治理 ACL。web 只做会话、CSRF、路由和能力减法，不复制治理 ACL；`gc.scan`、`gc.apply`、`refs.rebuild`、`view.rm_base`、`fork.graft` 等操作仍留在 CLI。
+The web process does not replace meta-server and does not hold database credentials. It keeps one `admin`-scope control-plane key and translates browser sessions into the `account` / `ip` fields understood by the control plane. meta-server re-reads the account on every request and enforces governance ACLs. web handles sessions, CSRF, routing, and capability subtraction only; it does not duplicate governance ACLs. Operations such as `gc.scan`, `gc.apply`, `refs.rebuild`, `view.rm_base`, and `fork.graft` remain in the CLI.
 
-### 请求链路
+### Request path
 
-![Web 管理台架构：浏览器通过 HTTP 访问独立 web 进程，web 调用 meta-server 控制面 API，再由 meta-server 读写 SQLite 或 PostgreSQL](assets/web-architecture.svg)
+![Web console architecture: a browser reaches the standalone web process over HTTP, web calls the meta-server control-plane API, and meta-server reads or writes SQLite or PostgreSQL](assets/web-architecture-en.svg)
 
 核心：浏览器只面向 web，治理 ACL 与数据库访问仍由 meta-server 控制。 / Core: browsers face only web; meta-server retains governance ACLs and database access.
 
-### 启动与访问
+### Start and access
 
-先为 meta-server 增加 `--control-listen 127.0.0.1:50111`，再准备内容为 `<id>:<secret>` 的 `admin` scope key 文件。控制面端口是 `50111`，不是挂载面 `50110`。
+Add `--control-listen 127.0.0.1:50111` to meta-server, then prepare an `admin`-scope key file containing `<id>:<secret>`. The control-plane port is `50111`, not the mount-plane port `50110`.
 
 ```bash
 grovefs web --control-server 127.0.0.1:50111 \
   --api-key-file /etc/grovefs/web-admin.key --listen 127.0.0.1:8787
 ```
 
-预期关键输出：
+Expected key output:
 
 ```text
 grovefs web: management console on http://127.0.0.1:8787/
@@ -310,73 +310,73 @@ grovefs web: management console on http://127.0.0.1:8787/
   sessions      : 8h idle window, 4 worker threads
 ```
 
-默认只监听回环地址。启动时会先调用控制面 `info` 探测后端与凭据，失败则不绑定端口。需要远程访问时，请使用 SSH 隧道或带 TLS 的反向代理；不要直接把明文 HTTP 管理台暴露到公网。
+The default bind address is loopback-only. At startup, web calls the control-plane `info` method to probe the backend and credentials; it does not bind the port if that probe fails. For remote access, use an SSH tunnel or a TLS reverse proxy rather than exposing plain HTTP directly to the Internet.
 
-### 界面示例
+### Interface examples
 
-![Web 管理台总览页：展示树引擎、登录账号、基视图、定义、密钥和挂载会话等治理状态](assets/screenshots/web-overview.png)
+![Web console Overview page showing the tree engine, signed-in account, base views, definitions, keys, and mount sessions](assets/screenshots/web-overview.png)
 
 核心：总览把部署、账号、视图与密钥状态集中在一页。 / Core: Overview consolidates deployment, account, view, and key state.
 
-![Web 管理台审计页：展示保留策略、治理调用筛选条件和最近审计记录](assets/screenshots/web-audit.png)
+![Web console Audit page showing the retention policy, governance-call filters, and recent audit records](assets/screenshots/web-audit.png)
 
 核心：审计页集中查看保留策略、调用结果与失败记录。 / Core: Audit centralizes retention policy, call results, and failures.
 
-### 主要操作场景
+### Common operations
 
-- **创建与检查视图**：创建基视图、派生视图、别名和 fork，并查看定义与挂载状态。
-- **铸造与轮换密钥**：为账号或视图签发 key，设置只读、归属、备注和 TTL，并支持轮换与撤销。
-- **管理账号与授权**：创建 Web 账号，把账号授权到基视图，并调整角色与权限。
-- **查看审计日志**：按账号、key、操作、视图和结果筛选控制面调用，设置保留窗口。
-- **观察存储状态**：在存储页查看树引擎、容量和部署后端信息。
+- **Create and inspect views**: create base, derived, alias, and fork views, then inspect definitions and mount state.
+- **Mint and rotate keys**: issue keys for accounts or views with read-only mode, owner, note, and TTL; rotate or revoke them when needed.
+- **Manage accounts and grants**: create web accounts, grant them access to base views, and adjust roles and permissions.
+- **Inspect audit logs**: filter control-plane calls by account, key, operation, view, and result, and configure the retention window.
+- **Observe storage**: use the Storage page to inspect the tree engine, capacity, and deployment backend.
 
-### 与六形态的关系
+### Relationship to the six shapes
 
-Web 管理台不按元数据形态分支。它只连接一台已启用 `--control-listen` 的 meta-server；SQLite 单机、PG 单实例、treedb 单实例、多 meta-server 分片和共享 PG 控制面都经同一控制面协议读取状态。形态 4 下，把 web 的 `--control-server` 指向 ring 中任一成员的控制口，整环状态由该 meta-server 路由给出。
+The web console does not branch by metadata shape. It connects to one meta-server with `--control-listen` enabled. SQLite single-host, PostgreSQL, treedb, multi-meta-server shards, and shared PG control planes are all read through the same control-plane protocol. For shape 4, point web's `--control-server` at any ring member; that meta-server routes the whole-ring view.
 
-## MCP 智能体接口
+## MCP agent interface
 
-`grovefs mcp` 是 MCP 客户端按需启动的 stdio 子进程，不是常驻服务，也不监听端口。它使用换行分隔的 JSON-RPC 2.0，默认协商 MCP `2025-06-18`，并兼容 `2025-03-26` 与 `2024-11-05`；常用方法面包括 `initialize`、`ping`、`tools/list`、`tools/call`，以及 resources、prompts、completion、logging 和通知。
+`grovefs mcp` is a stdio child process started on demand by an MCP client, not a resident service, and it does not listen on a port. It uses newline-delimited JSON-RPC 2.0, negotiates MCP `2025-06-18` by default, and accepts `2025-03-26` and `2024-11-05`. Common methods include `initialize`, `ping`, `tools/list`, and `tools/call`, plus resources, prompts, completion, logging, and notifications.
 
-MCP 固定暴露 10 个控制面工具，只操作视图定义与元数据，不挂载文件系统，也不读写对象字节。入口分两类：本地绑定用 `--meta-dir`、`--meta-store` 或 `--control-plane` 直接打开 SQLite、PostgreSQL 或 treedb 控制面；远程绑定用 `--control-server` 加 `--api-key` 把每个工具调用发到远端 meta-server 控制口，用于治理单进程无法直接看全的分片环。
+MCP exposes exactly 10 control-plane tools. They operate on view definitions and metadata only: no filesystem is mounted and no object bytes are read or written. The entry point has two binding modes: a local binding opens SQLite, PostgreSQL, or treedb through `--meta-dir`, `--meta-store`, or `--control-plane`; a remote binding sends each tool call to a meta-server control port through `--control-server` and `--api-key`, used for shard rings that one stdio process cannot reach directly.
 
-### 六形态接入方式
+### Six-shape binding
 
-| # | 形态 | MCP 启动式 | 绑定 store | 工具覆盖 |
+| # | Shape | MCP startup | Bound store | Tool coverage |
 | --- | --- | --- | --- | --- |
-| 1 | SQLite 单机/同机多进程 | `mcp --meta-dir D` | `FileControlStore` | 10/10 |
-| 2 | PG 单 meta-server | `mcp --meta-store postgres://…/db` | `PgControlStore` | 10/10 |
-| 3 | treedb 单 meta-server | `mcp --meta-dir D --meta-store treedb://a[,b]` | `TreedbControlStore`：定义/密钥本地 SQLite，树在引擎 | 10/10 |
-| 4 | 多 meta-server 分片（SQLite 树） | `mcp --control-server host:port --api-key ID:SECRET` | `RemoteControlStore`：请求发到 ring 成员控制口 | 9/10，`list_view_tree` 回落到 mount/du |
-| 5 | 多 meta-server 分片（PG 后端） | `mcp --meta-store postgres://…/db` | `PgControlStore`：同一 PG schema 池，跨实例并集读树 | 10/10 |
-| 6 | 多 meta-server 分片（treedb + 共享 PG） | `mcp --meta-dir D --meta-store treedb://a,b --control-plane postgres://…/db` | `TreedbControlStore`：定义/密钥走共享 PG，树在引擎 | 10/10 |
+| 1 | SQLite single-host / same-host multi-process | `mcp --meta-dir D` | `FileControlStore` | 10/10 |
+| 2 | PostgreSQL, one meta-server | `mcp --meta-store postgres://…/db` | `PgControlStore` | 10/10 |
+| 3 | treedb, one meta-server | `mcp --meta-dir D --meta-store treedb://a[,b]` | `TreedbControlStore`: definitions and keys in local SQLite, trees in the engine | 10/10 |
+| 4 | Multi-meta-server shard, SQLite trees | `mcp --control-server host:port --api-key ID:SECRET` | `RemoteControlStore`: requests travel to a ring member's control port | 9/10; `list_view_tree` falls back to mount/du |
+| 5 | Multi-meta-server shard, PostgreSQL backend | `mcp --meta-store postgres://…/db` | `PgControlStore`: same PG schema pool; cross-instance physical trees are unioned | 10/10 |
+| 6 | Multi-meta-server shard, treedb + shared PG | `mcp --meta-dir D --meta-store treedb://a,b --control-plane postgres://…/db` | `TreedbControlStore`: definitions and keys in shared PG, trees in the engine | 10/10 |
 
-`--control-plane` 只与 treedb `--meta-store` 配合；`--control-server` 与本地 `--meta-dir` / `--meta-store` / `--control-plane` 互斥。远程模式下 `--api-key` 是 admin key，服务端自己写 MCP 审计，因此不能叠加 `--require-api-key`。
+`--control-plane` is valid only alongside a treedb `--meta-store`; `--control-server` cannot be combined with local `--meta-dir`, `--meta-store`, or `--control-plane`. In remote mode the admin key passed through `--api-key` is the credential, and the server writes the MCP audit itself, so `--require-api-key` must not be added.
 
-### 调用链路
+### Call path
 
-![MCP 架构：AI 客户端启动 grovefs mcp 子进程，通过 stdin/stdout 交换 JSON-RPC，进程本地读写元数据后端，或经远程治理口访问远端服务端](assets/mcp-flow.svg)
+![MCP architecture: an AI client starts the grovefs mcp child process, exchanges JSON-RPC over stdin/stdout, and the process reads or writes metadata locally or sends governance requests to a remote control port](assets/mcp-flow-en.svg)
 
 核心：客户端拥有 MCP 子进程，工具调用最终复用 CLI 的库函数与元数据契约。 / Core: the client owns the MCP child process, whose tools reuse the CLI library contract and metadata store.
 
-### 工具清单
+### Tool list
 
-以下名称与顺序和 `tools/list` 一致：
+The names and order below match `tools/list`:
 
-| # | Tool | 用途 | 必需参数 |
+| # | Tool | Purpose | Required arguments |
 | --- | --- | --- | --- |
-| 1 | `list_views` | 列出物理视图与治理定义 | 无 |
-| 2 | `define_derived_view` | 创建或替换只读派生视图 | `name`, `base`, `rules` |
-| 3 | `alias_view` | 创建或替换物理视图的纯别名 | `name`, `real` |
-| 4 | `fork_view` | 从基视图创建独立元数据 fork | `name`, `base` |
-| 5 | `graft_view` | 将筛选后的子树 graft 到目标视图 | `name`, `map` |
-| 6 | `remove_view` | 删除派生、别名或 fork 定义 | `name` |
-| 7 | `preview_rules` | 预检规则语法 | `rules` |
-| 8 | `validate_definition` | 发布前执行完整 dry-run | `name`, `base`, `rules` |
-| 9 | `list_view_tree` | 渲染挂载视角的目录列表 | 无 |
-| 10 | `get_view` | 读取单个视图的完整定义 | `name` |
+| 1 | `list_views` | List physical views and governed definitions | None |
+| 2 | `define_derived_view` | Create or replace a read-only derived view | `name`, `base`, `rules` |
+| 3 | `alias_view` | Create or replace a pure alias for a physical view | `name`, `real` |
+| 4 | `fork_view` | Create an independent metadata fork from a base view | `name`, `base` |
+| 5 | `graft_view` | Graft a curated subtree into a destination view | `name`, `map` |
+| 6 | `remove_view` | Remove a derived, alias, or fork definition | `name` |
+| 7 | `preview_rules` | Preflight rule syntax | `rules` |
+| 8 | `validate_definition` | Run the full pre-publish dry run | `name`, `base`, `rules` |
+| 9 | `list_view_tree` | Render the directory listing seen by a mount | None |
+| 10 | `get_view` | Read the complete definition of one view | `name` |
 
-### 最小客户端配置
+### Minimal client configuration
 
 ```json
 {
@@ -389,9 +389,9 @@ MCP 固定暴露 10 个控制面工具，只操作视图定义与元数据，不
 }
 ```
 
-将 `/data/grovefs` 替换为控制面元数据目录，并确保客户端能找到 `grovefs` 可执行文件。
+Replace `/data/grovefs` with the control-plane metadata directory and make sure the client can find the `grovefs` executable.
 
-### 远程治理配置
+### Remote governance configuration
 
 ```json
 {
@@ -404,17 +404,17 @@ MCP 固定暴露 10 个控制面工具，只操作视图定义与元数据，不
 }
 ```
 
-把 `10.0.0.1:50111` 替换为 ring 中任一 meta-server 的 `--control-listen` 地址，把 `<id>:<secret>` 替换为 admin key。
+Replace `10.0.0.1:50111` with the `--control-listen` address of any ring member, and `<id>:<secret>` with an admin key.
 
-### 一次工具调用
+### One tool call
 
-请求：
+Request:
 
 ```json
 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_views","arguments":{}}}
 ```
 
-空元数据目录上的响应：
+Response against an empty metadata directory:
 
 ```json
 {
@@ -437,83 +437,83 @@ MCP 固定暴露 10 个控制面工具，只操作视图定义与元数据，不
 }
 ```
 
-治理拒绝通常放在 `result.isError` 中，并沿用 CLI 的拒绝文案；JSON-RPC `error` 层只描述协议错误。
+Governance refusals normally appear inside `result.isError` with the CLI's verbatim refusal text; the JSON-RPC `error` layer describes protocol errors only.
 
-### 与 CLI 的关系和鉴权
+### CLI relationship and authentication
 
-**一个契约、两个入口**：`grovefs mcp` 与 `grovefs view` 子命令共用 `grovefs::mcp` 库函数、参数校验和拒绝文案，因此 Agent 工具面不会与 CLI 治理语义漂移。
+**One contract, two entrances**: `grovefs mcp` and the `grovefs view` subcommands share the `grovefs::mcp` library functions, argument validation, and refusal text, so the agent tool surface cannot drift from CLI governance semantics.
 
-可用 `grovefs mcp --require-api-key` 开启可选鉴权门。客户端在 `initialize.params` 中传入 `apiKey: "<id>:<secret>"`，或由运维方在子进程环境中设置 `GROVEFS_MCP_API_KEY`。未鉴权时，`initialize` 与 `ping` 仍开放，`tools/list`、`tools/call` 等状态方法会被拒绝；每次工具调用都会落审计。
+Use `grovefs mcp --require-api-key` to enable the optional authentication gate. The client can pass `apiKey: "<id>:<secret>"` in `initialize.params`, or the operator can set `GROVEFS_MCP_API_KEY` in the child-process environment. Without authentication, `initialize` and `ping` remain open, while stateful methods such as `tools/list` and `tools/call` are rejected. Every tool call is audited.
 
-## 部署指南
+## Deployment guide
 
-三档部署共享同一套客户端协议和挂载命令，区别主要在服务端拓扑、元数据后端和运维方式。上面的六种元数据形态细分“树与控制面落在哪里”，与下面的三档运维选型正交。
+All three deployment tiers share the same client protocol and mount command. The differences are in server topology, metadata backend, and operational model. The six metadata shapes above refine where trees and the control plane live; they are orthogonal to the three operational tiers below.
 
-### 部署选型建议
+### Choosing a deployment tier
 
-- 只在单机验证功能、CI 或开发调试：选择**单机开发**。
-- 一台 meta-server 加多台 data-server，希望零数据库运维：选择 **SQLite 分布式**。
-- 需要多 meta-server 分片、集中治理和数据库级 HA：选择 **PostgreSQL 生产**。
+- For single-host feature validation, CI, or local development, choose **Single-host development**.
+- For one meta-server plus multiple data-servers with no database operations, choose **Distributed SQLite**.
+- For multiple meta-server shards, centralized governance, and database-level HA, choose **PostgreSQL production**.
 
-### 三档部署对比
+### Deployment tier comparison
 
-| 维度 | 单机开发 | SQLite 分布式 | PostgreSQL 生产 |
+| Dimension | Single-host development | Distributed SQLite | PostgreSQL production |
 | --- | --- | --- | --- |
-| 典型拓扑 | 四进程同机 | manager + 单 meta-server + 多 data-server + 多客户端 | manager + 多 meta-server 分片 + 多 data-server 条带 + PostgreSQL |
-| 元数据后端 | 内嵌 SQLite，每视图一个 DB 文件 | 内嵌 SQLite，每视图一个 DB 文件 | 每视图一个 schema；控制面在 `grovefs_control` |
-| 控制面 | meta-server 本地文件 | meta-server 本地文件；可选 `--control-listen` 远程治理 | PostgreSQL 共享控制面 |
-| 示例端口 | `50055` / `50110` / `50100`；可选控制面 `50111`、Web `8787` | `50055` / `50110` / `50100`；可选控制面 `50111`、Web `8787` | `50055` / `50110` / `50100`；PostgreSQL `5432`；可选控制面 `50111`、Web `8787` |
-| HA 方案 | 无，适合开发测试 | GroveFS 原生 primary/standby、`--sync-repl`、`--witness` | PostgreSQL 流复制、备份与 PITR |
-| 多 meta-server 分片 | 不适用 | 默认不支持；需额外引入共享 PostgreSQL 控制面 | `--shard-ring` / `--shard-id`，与 HA 正交 |
-| 多 data-server 条带 | 可选，同机多进程 | 支持，成员需稳定且唯一 | 支持，成员需稳定且唯一 |
-| 适用规模 | 单机开发、功能验证、CI | 小型内网、团队共享、简单运维 | 生产多租户、集中治理、多分片与数据库级 HA |
-| 运维成本 | 最低 | 中等 | 最高 |
+| Typical topology | Four processes on one host | manager + one meta-server + multiple data-servers + multiple clients | manager + multiple meta-server shards + multiple data-server stripe members + PostgreSQL |
+| Metadata backend | Embedded SQLite; one DB file per view | Embedded SQLite; one DB file per view | One schema per view; control plane in `grovefs_control` |
+| Control plane | Local meta-server files | Local meta-server files; optional `--control-listen` for remote governance | Shared PostgreSQL control plane |
+| Example ports | `50055` / `50110` / `50100`; optional control plane `50111` and web `8787` | `50055` / `50110` / `50100`; optional control plane `50111` and web `8787` | `50055` / `50110` / `50100`; PostgreSQL `5432`; optional control plane `50111` and web `8787` |
+| HA | None; for development and testing | GroveFS-native primary/standby, `--sync-repl`, `--witness` | PostgreSQL streaming replication, backups, and PITR |
+| Multi-meta-server sharding | Not applicable | Not supported by default; requires an additional shared PostgreSQL control plane | `--shard-ring` / `--shard-id`; orthogonal to HA |
+| Multi-data-server striping | Optional; multiple processes on one host | Supported; members must be stable and unique | Supported; members must be stable and unique |
+| Best fit | Single-host development, feature validation, CI | Small internal networks, team sharing, simple operations | Production multi-tenancy, centralized governance, sharding, and database-grade HA |
+| Operational cost | Lowest | Moderate | Highest |
 
-> **SQLite 分布式不是共享同一个 SQLite 文件。** 默认仍由一台 meta-server 持有权威树，多台客户端远程挂载；多台 data-server 只负责字节条带。需要多个 meta-server 分片时，使用 PostgreSQL 作为共享控制面。
+> **Distributed SQLite does not mean sharing one SQLite file across machines.** By default, one meta-server still owns the authoritative tree and multiple clients mount it remotely; multiple data-servers only stripe bytes. Use PostgreSQL as the shared control plane when multiple meta-servers must shard views.
 
-### 单机开发
+### Single-host development
 
-最快路径就是上面的快速上手：四个进程同机、回环地址、内嵌 SQLite，无需外部数据库。完整步骤见 [USAGE.md](USAGE.md) 或 [docs/deploy.html#s11](docs/deploy.html#s11)。
+The quick start above is the shortest path: four processes on one host, loopback addresses, and embedded SQLite with no external database. See the [User Guide](USAGE.en.md) or [docs/deploy.html#s11](docs/deploy.html#s11) for the full walkthrough.
 
-### Docker 镜像
+### Docker image
 
-仓库提供 [Dockerfile](Dockerfile)，可构建包含服务端与 CLI 的镜像：
+The repository includes a [Dockerfile](Dockerfile) that builds an image with the servers and CLI:
 
 ```bash
 docker build -t grovefs:local .
 docker run grovefs:local --help
 ```
 
-预期：`--help` 列出 `mount`、`manager`、`meta-server`、`data-server`、`view`、`web` 等子命令。镜像默认以非 root 用户运行；容器内 FUSE 挂载仍需宿主机提供 `/dev/fuse` 并授予相应设备权限。
+Expected: `--help` lists subcommands such as `mount`, `manager`, `meta-server`, `data-server`, `view`, and `web`. The image runs as a non-root user by default; FUSE inside a container still requires `/dev/fuse` from the host and the relevant device permissions.
 
-### 分布式生产拓扑
+### Distributed production topology
 
-下图以 PostgreSQL 生产档为例：manager 集中签发 roster；两台 meta-server 服务不同视图分片；两台 data-server 组成条带成员集；客户端拿到 roster 后直连 meta/data。
+The diagram below uses the PostgreSQL production tier: manager issues rosters centrally; two meta-servers serve different view shards; two data-servers form the stripe member set; clients connect directly to meta/data after receiving a roster.
 
-![PostgreSQL 分布式生产拓扑：manager 集中引导，多 meta-server 分片，多 data-server 条带](assets/topology-distributed.svg)
+![Distributed PostgreSQL production topology: central manager bootstrap, multiple meta-server shards, and multiple striped data-servers](assets/topology-distributed-en.svg)
 
-分片与高可用是两件事：分片让不同 meta-server 服务不同视图；HA 让同一视图在主备之间切换。二者可以组合，但不能互相替代。
+Sharding and high availability solve different problems: sharding lets different meta-servers serve different views; HA fails one view over between primary and standby. They can be combined, but neither replaces the other.
 
-### SQLite 分布式命令示例
+### Distributed SQLite command example
 
-示例节点：
+Example nodes:
 
-- `node0` `10.0.0.4`：manager。
-- `node1` `10.0.0.5`：meta-server + data-server `member-id 0`。
-- `node2` `10.0.0.8`：第二个 data-server `member-id 1`，用于条带。
-- `node3` / `node4`：客户端。
+- `node0` `10.0.0.4`: manager.
+- `node1` `10.0.0.5`: meta-server + data-server `member-id 0`.
+- `node2` `10.0.0.8`: second data-server `member-id 1` for striping.
+- `node3` / `node4`: clients.
 
-所有存储节点和客户端应通过权限为 `600` 的 `/etc/grovefs/cluster.env` 或 systemd `EnvironmentFile` 注入同一个 `GROVEFS_TOKEN`；下面省略 `--token`，避免把口令放进 argv。在当前 shell 手动执行后续命令前，先运行 `set -a; . /etc/grovefs/cluster.env; set +a`；systemd 会自动完成注入。
+All storage nodes and clients should receive the same `GROVEFS_TOKEN` through a permission-`600` `/etc/grovefs/cluster.env` file or systemd `EnvironmentFile`. The examples omit `--token` so credentials do not appear in argv. Before running the following commands manually in a shell, run `set -a; . /etc/grovefs/cluster.env; set +a`; systemd performs this injection automatically.
 
-环境文件内容：
+Environment-file contents:
 
 ```dotenv
 GROVEFS_TOKEN=replace-with-a-long-random-value
 ```
 
-下列服务命令按前台 `ExecStart` 形式展示；手动演练时请在独立终端运行每条服务命令，生产环境交由 systemd 托管。
+The service commands below use the foreground `ExecStart` form. For a manual walkthrough, run each service command in its own terminal; in production, supervise them with systemd.
 
-#### node0：声明拓扑并启动 manager
+#### node0: declare the topology and start manager
 
 ```bash
 grovefs --home /srv/mgr manager define --name prod \
@@ -523,16 +523,16 @@ grovefs --home /srv/mgr manager define --name prod \
 grovefs --home /srv/mgr manager serve --listen 0.0.0.0:50055
 ```
 
-预期关键输出：
+Expected key output:
 
 ```text
 + deployment 'prod' declared in .../manager/deployments.json
 manager listening on 0.0.0.0:50055 (host-readable state .../manager/deployments.json)
 ```
 
-首次启动后，把 `manager/join.key` 安全复制到每台存储节点，把 `manager/roster.key` 安全复制到客户端。客户端永远不需要 join key。
+After the first start, securely copy `manager/join.key` to every storage node and `manager/roster.key` to every client. Clients never need the join key.
 
-#### node1：创建视图并启动 meta/data 服务
+#### node1: create the view and start meta/data services
 
 ```bash
 grovefs view --meta-dir /data/cluster create --view team
@@ -547,7 +547,7 @@ grovefs data-server --data-dir /data/cluster --listen 0.0.0.0:50100 \
   --deployment prod
 ```
 
-预期关键输出：
+Expected key output:
 
 ```text
 + created BASE view 'team' at .../meta/team/team.db
@@ -556,7 +556,7 @@ meta-server: metadata backend sqlite — one db file per view under <base>/meta/
 data-server listening on 0.0.0.0:50100 (host ..., 1 data root, /data/cluster)
 ```
 
-#### node2：启动第二个条带成员
+#### node2: start the second stripe member
 
 ```bash
 grovefs data-server --data-dir /data/cluster-b --listen 0.0.0.0:50100 \
@@ -565,22 +565,22 @@ grovefs data-server --data-dir /data/cluster-b --listen 0.0.0.0:50100 \
   --deployment prod
 ```
 
-`member-id` 必须在整个集群中唯一且稳定；客户端按身份而非地址顺序放置条带块。
+Each `member-id` must be unique and stable across the cluster; clients place stripe chunks by identity rather than address order.
 
-#### 检查注册并挂载
+#### Verify registration and mount
 
 ```bash
-# 在 node0（manager）检查注册
+# On node0 (manager), verify registration
 grovefs manager status --server 10.0.0.4:50055 \
   --join-key-file /srv/mgr/manager/join.key
 
-# 在 node3/node4（客户端）挂载
+# On node3/node4 (clients), mount the view
 grovefs mount --view team --mountpoint /mnt/team \
   --manager 10.0.0.4:50055 --deployment prod \
   --roster-key-file /etc/grovefs/roster.key
 ```
 
-`manager status` 应显示三个节点均已注册（JSON 节选）：
+`manager status` should show all three nodes registered (JSON excerpt):
 
 ```json
 {
@@ -600,20 +600,20 @@ grovefs mount --view team --mountpoint /mnt/team \
 }
 ```
 
-挂载成功标志：
+Successful mount marker:
 
 ```text
 + manager 10.0.0.4:50055: deployment 'prod' epoch 1 resolved meta [10.0.0.5:50110] data [10.0.0.5:50100,10.0.0.8:50100] (signature verified, valid for 300s more)
 + mounted view 'team' at /mnt/team
 ```
 
-> roster 携带的是**声明集**，不是健康子集。使用条带时必须把全部 data-server 写入 `manager define --data`；任一已声明成员未启动都会导致挂载失败，而不是静默跳过。
+> A roster carries the **declared set**, not a healthy subset. When using striping, list every data-server in `manager define --data`. If any declared member is down, the mount fails instead of silently skipping it.
 
-### PostgreSQL 生产命令示例
+### PostgreSQL production command example
 
-PostgreSQL 档只改变元数据与控制面的落点：每视图一个 schema，控制面位于 `grovefs_control`；data-server 的字节路径不变，客户端命令也与 SQLite 档一致。
+The PostgreSQL tier changes only where metadata and the control plane live: one schema per view, with the control plane in `grovefs_control`. The data-server byte path and client mount command stay the same as in the SQLite tier.
 
-#### db1：创建角色与数据库
+#### db1: create the role and database
 
 ```bash
 sudo -u postgres psql -c "CREATE ROLE grove LOGIN PASSWORD 'CHANGE_ME';"
@@ -622,18 +622,18 @@ sudo -u postgres psql -d grovefs \
   -c "GRANT CREATE,CONNECT ON DATABASE grovefs TO grove;"
 ```
 
-把 `CHANGE_ME` 换成强口令；若口令包含 URL 保留字符，按 URL 规则编码。GroveFS 只需要 `CREATE` 与 `CONNECT`，不需要 superuser，也不需要预建业务表。
+Replace `CHANGE_ME` with a strong password; URL-encode it if it contains URL-reserved characters. GroveFS needs only `CREATE` and `CONNECT`, not superuser, and does not require pre-created business tables.
 
-#### node1：通过环境变量提供后端与凭据
+#### node1: provide the backend and credentials through environment variables
 
-创建权限为 `600` 的 `/etc/grovefs/meta.env`：
+Create `/etc/grovefs/meta.env` with permission `600`:
 
 ```dotenv
 GROVEFS_META_STORE=postgres://grove:CHANGE_ME@10.0.0.9:5432/grovefs
 GROVEFS_TOKEN=replace-with-a-long-random-value
 ```
 
-先在当前 shell 加载环境文件并创建视图：
+Load the environment file in the current shell and create the view:
 
 ```bash
 set -a
@@ -642,7 +642,7 @@ set +a
 grovefs view create --view team
 ```
 
-然后在独立终端或 systemd 中启动服务：
+Then start the services in separate terminals or through systemd:
 
 ```bash
 grovefs meta-server --listen 0.0.0.0:50110 \
@@ -655,7 +655,7 @@ grovefs data-server --data-dir /data/cluster --listen 0.0.0.0:50100 \
   --deployment prod
 ```
 
-预期关键输出：
+Expected key output:
 
 ```text
 + created BASE view 'team' (schema grovefs_v_<hex>) on instance 'pg1'
@@ -663,7 +663,7 @@ meta-server listening on 0.0.0.0:50110 (base ..., role Primary)
 meta-server: metadata backend postgres — one schema per view in PostgreSQL; <base> holds no trees
 ```
 
-客户端仍使用同一条挂载命令：
+Clients still use the same mount command:
 
 ```bash
 grovefs mount --view team --mountpoint /mnt/team \
@@ -671,56 +671,56 @@ grovefs mount --view team --mountpoint /mnt/team \
   --roster-key-file /etc/grovefs/roster.key
 ```
 
-注意事项：
+Notes:
 
-- PostgreSQL 下视图名不得超过 25 字节。
-- PostgreSQL 备份覆盖元数据与控制面；data-server 的 `blocks/` 字节仍需单独备份与恢复。
-- GroveFS 原生 `--role` / `--peer` / `--witness` 与 PostgreSQL 后端互斥；HA、备份和 PITR 交给 PostgreSQL。
-- 多 meta-server 分片使用共享 PostgreSQL 控制面、`--shard-ring` 和 `--shard-id`；客户端不需要任何分片参数。完整示例见 [docs/deploy.html#s15](docs/deploy.html#s15)。
-- 连接串和 token 不要写进命令行或提交进仓库；使用权限受限的环境文件或 secret manager。
+- In PostgreSQL mode, view names are limited to 25 bytes.
+- PostgreSQL backups cover metadata and the control plane; data-server `blocks/` bytes still need separate backup and recovery.
+- GroveFS-native `--role` / `--peer` / `--witness` options are mutually exclusive with the PostgreSQL backend; HA, backups, and PITR belong to PostgreSQL.
+- Multi-meta-server sharding uses a shared PostgreSQL control plane plus `--shard-ring` and `--shard-id`; clients need no sharding flags. See [docs/deploy.html#s15](docs/deploy.html#s15) for the full example.
+- Never put connection strings or tokens in command lines or commit them to the repository; use restricted environment files or a secret manager.
 
-### 生产环境检查清单
+### Production checklist
 
-- 所有节点使用同一版本的 GroveFS 二进制。
-- `manager define` 中的地址与各节点 `--advertise-addr` 完全一致。
-- `--data` 列出完整条带成员集，每个 `member-id` 唯一且稳定。
-- `join.key` 只分发给存储节点；`roster.key` 分发给客户端；两者都按 `0600` 或更严格权限保护。
-- 启用 token 或 API key；管理面与数据面仅对受信网段开放。
-- 用 systemd 托管服务，设置 `Restart=on-failure` 和合理的 `LimitNOFILE`。
-- SQLite HA 部署配置 `--witness` 第三方仲裁；使用多个 witness 时选奇数个，避免偶数票无法形成稳定多数派。PostgreSQL HA 使用数据库自身的复制与恢复机制。
+- Run the same GroveFS binary version on every node.
+- Make every `manager define` address exactly match the corresponding node's `--advertise-addr`.
+- List the complete stripe member set in `--data`, with a unique and stable `member-id` for each member.
+- Distribute `join.key` only to storage nodes and `roster.key` only to clients; protect both with `0600` or stricter permissions.
+- Enable a token or API key; expose the management and data planes only to trusted networks.
+- Supervise services with systemd, `Restart=on-failure`, and a reasonable `LimitNOFILE`.
+- For SQLite HA, configure third-party arbitration with `--witness`; when using multiple witnesses, choose an odd count so a stable majority is possible. For PostgreSQL HA, use the database's own replication and recovery mechanisms.
 
-### 常见问题与排障
+### Troubleshooting
 
-| 症状 | 优先检查 |
+| Symptom | Check first |
 | --- | --- |
-| mount 提示 roster 签名验证失败 | `--roster-key-file` 必须对应签发 roster 的 manager；重新安全分发 `roster.key`。 |
-| mount 提示连接拒绝或超时 | 用 `manager status` 确认节点 `registered: true`，并核对 `--advertise-addr` 与 `manager define` 完全一致。 |
-| 条带挂载失败，但部分 data-server 正常 | roster 是声明集；启动 `manager define --data` 中列出的全部成员，或从声明中移除退役成员。 |
-| FUSE 报权限错误 | 检查 `/dev/fuse`、`fusermount`/`fusermount3` 和挂载点权限。 |
-| PostgreSQL 视图创建失败 | 检查视图名不超过 25 字节、数据库角色具备 `CREATE`/`CONNECT`，且 `GROVEFS_META_STORE` 已加载。 |
+| mount reports roster signature verification failure | `--roster-key-file` must belong to the manager that issued the roster; securely redistribute `roster.key`. |
+| mount reports connection refused or timeout | Use `manager status` to confirm `registered: true`, then verify that every `--advertise-addr` exactly matches `manager define`. |
+| A striped mount fails while some data-servers are healthy | A roster is a declared set; start every member listed in `manager define --data`, or remove retired members from the declaration. |
+| FUSE reports a permission error | Check `/dev/fuse`, `fusermount`/`fusermount3`, and mountpoint permissions. |
+| PostgreSQL view creation fails | Check that the view name is at most 25 bytes, the role has `CREATE`/`CONNECT`, and `GROVEFS_META_STORE` is loaded. |
 
-## 使用示例
+## Usage examples
 
-### 挂载视图
+### Mount a view
 
 ```bash
-# 读写挂载
+# Read-write mount
 grovefs mount --view team --mountpoint /mnt/team \
   --manager 10.0.0.5:50055 --deployment prod \
   --roster-key-file /etc/grovefs/roster.key
 
-# 只读挂载
+# Read-only mount
 grovefs mount --view team --mountpoint /mnt/team-ro \
   --manager 10.0.0.5:50055 --deployment prod \
   --roster-key-file /etc/grovefs/roster.key --ro
 
-# 卸载
+# Unmount
 grovefs umount --mountpoint /mnt/team
 ```
 
-manager 只在挂载引导时参与，不在数据 IO 路径上；manager 宕机不会影响已经建立的挂载。
+Manager participates only during mount bootstrap and is not on the data IO path, so a manager outage does not disturb an established mount.
 
-### 使用标准文件命令
+### Use ordinary file commands
 
 ```bash
 ls /mnt/team
@@ -730,94 +730,94 @@ mv /mnt/team/workspace/demo /mnt/team/workspace/renamed
 flock -x /mnt/team/workspace.lock -c 'echo locked'
 ```
 
-GroveFS 没有名为 `gfs` 的文件命令封装；挂载后直接使用系统自带的 `ls`、`cat`、`mv`、`flock` 等工具。
+GroveFS does not ship a `gfs` file-command wrapper. Once mounted, use the standard `ls`, `cat`, `mv`, `flock`, and other system tools directly.
 
-默认跨客户端失效推送会让另一挂载中的新建、删除、重命名和追加及时可见；需要零 TTL、绕过页缓存的严格模式时，在挂载命令中加入 `--no-cache`。
+Default cross-client invalidation makes creates, deletes, renames, and appends visible to other mounts without waiting for a TTL. Add `--no-cache` when you need zero TTL and page-cache bypass.
 
-### 铸造、轮换和撤销 API key
+### Mint, rotate, and revoke API keys
 
 ```bash
-# 为 team 视图铸造一把只能挂载的 key；明文只打印一次
+# Mint a mount-only key for the team view; plaintext is printed once
 grovefs apikey --meta-dir /data/cluster create \
   --label team-mount --for mount --view team --ro
 
-# 查看 key 元数据，不显示 secret
+# Inspect key metadata without revealing the secret
 grovefs apikey --meta-dir /data/cluster list --view team
 
-# 轮换：保留 id、标签、scope、视图绑定和审计历史，只替换 secret
+# Rotate: keep id, label, scope, view binding, and audit history; replace only the secret
 read -r -p "Key id: " KEY_ID
 grovefs apikey --meta-dir /data/cluster rotate --id "$KEY_ID"
 
-# 撤销：保留审计归属，但拒绝后续认证
+# Revoke: keep audit attribution but reject future authentication
 grovefs apikey --meta-dir /data/cluster revoke --id "$KEY_ID"
 ```
 
-服务端启用 `--require-api-key` 后，客户端用 `mount --api-key "$KEY"` 传入 `<id>:<secret>`。轮换后的旧 secret 在下次握手失效；已建立会话会在 1 秒复验窗口内被撤销切断。
+When the servers enable `--require-api-key`, clients pass `<id>:<secret>` through `mount --api-key "$KEY"`. A rotated secret stops working at the next handshake; revoking a key cuts off an established session within the 1-second recheck window.
 
-### 启动 Web 管理台
+### Start the web console
 
-先为 `meta-server` 配置控制面监听，再启动独立 HTTP 网关。控制面端口是 `50111`，不是挂载面 `50110`。
+Configure the control-plane listener on `meta-server`, then start the standalone HTTP gateway. The control plane uses `50111`, not the mount plane on `50110`.
 
 ```bash
-# meta-server 启动命令追加：
+# Append to the meta-server command:
 #   --control-listen 127.0.0.1:50111
 
 grovefs web --control-server 127.0.0.1:50111 \
   --api-key-file /etc/grovefs/web-admin.key --listen 127.0.0.1:8787
 ```
 
-预期：
+Expected:
 
 ```text
 grovefs web: management console on http://127.0.0.1:8787/
   control plane : 127.0.0.1:50111 (backend sqlite)
 ```
 
-默认只监听回环地址。需要远程访问时，请使用 SSH 隧道或带 TLS 的反向代理；不要把明文 HTTP 管理台直接暴露到公网。
+The default bind is loopback-only. For remote access, use an SSH tunnel or a TLS-enabled reverse proxy; do not expose the plaintext HTTP console directly to the internet.
 
-### 远程运维与可观测性
+### Remote operations and observability
 
-以下命令不经过 FUSE，可直接核对拓扑、容量、孤儿对象和视图状态。`ADMIN_KEY` 是具备 `admin` scope 的 `<id>:<secret>`；`gc` 默认只扫描，不删除对象。
+These commands bypass FUSE and inspect topology, capacity, orphaned objects, and view state directly. `ADMIN_KEY` is an admin-scope `<id>:<secret>` pair; `gc` only scans by default and does not delete objects.
 
 ```bash
-# 查看已注册节点与 roster 状态
+# Show registered nodes and roster status
 grovefs manager status --server 10.0.0.5:50055 \
   --join-key-file /srv/mgr/manager/join.key
 
-# 直接统计视图树与字节；条带存储需列出全部 data-server
+# Measure the view tree and bytes; striped stores need every data-server
 grovefs du --meta-server 10.0.0.5:50110 --view team \
   --data-servers 10.0.0.5:50100,10.0.0.8:50100
 
-# 通过控制面扫描孤儿对象，并以 JSON 输出
+# Scan orphaned objects through the control plane and print JSON
 grovefs gc --control-server 10.0.0.5:50111 \
   --api-key "$ADMIN_KEY" --data-servers 10.0.0.5:50100,10.0.0.8:50100 \
   --older-than 1h --json
 
-# 重建引用账本，查看会话与驻留状态
+# Rebuild the reference ledger and inspect session/resident state
 grovefs refs --control-server 10.0.0.5:50111 \
   --api-key "$ADMIN_KEY" rebuild
 grovefs view --control-server 10.0.0.5:50111 --api-key "$ADMIN_KEY" \
   stats --view team --json
 
-# 离线导出元数据树；真实字节需单独迁移
+# Export metadata offline; migrate the actual bytes separately
 grovefs view --meta-dir /data/cluster export --view team --out team.jsonl
 ```
 
-## 当前开发版聚焦
+## Current development focus
 
-当前源码版本为 **Cargo 2.0.1**（对应标签 `v2.0.1`；Linux 预编译产物在 `dist/v2.0` 孤儿分支，对应标签 `v2.0`），master 重点能力包括：manager 统一挂载引导、五页 Web 管理台、远程治理面、多 meta-server 分片、PostgreSQL 连接池弹性，以及实验性 treedb 后端。完整发布记录请以 [Releases](https://github.com/TechWander/GroveFS/releases) 和 [CHANGELOG.md](CHANGELOG.md) 为准；README 不复制完整变更历史。
+The current source version is **Cargo 2.0.1** (tag `v2.0.1`; prebuilt Linux binaries live on the `dist/v2.0` orphan branch and correspond to tag `v2.0`). The master branch focuses on manager-based mount bootstrap, the five-page web console, remote governance, multi-meta-server sharding, elastic PostgreSQL pools, and the experimental treedb backend. Use [Releases](https://github.com/TechWander/GroveFS/releases) and [CHANGELOG.md](CHANGELOG.md) for release history; this README does not duplicate the full changelog.
 
-## 社区与贡献
+## Community and contributing
 
-- **报告问题**：[GitHub Issues](https://github.com/TechWander/GroveFS/issues) · [Gitee Issues](https://gitee.com/techwanderer/grovefs/issues)
-- **提交建议**：请附操作系统、GroveFS 版本、完整命令、最小复现步骤和相关日志；涉及数据安全的日志请先脱敏。
-- **开发与测试**：阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 和 [USAGE.md 的扩展开发章节](USAGE.md#16-内部机制速览与扩展开发改代码的读者)，并运行构建、测试和文档检查。
-- **行为准则**：保持尊重、具体、可复现；安全漏洞请按 [SECURITY.md](SECURITY.md) 私下报告，不要公开密钥、token 或用户数据。
+- **Report issues**: [GitHub Issues](https://github.com/TechWander/GroveFS/issues) · [Gitee Issues](https://gitee.com/techwanderer/grovefs/issues)
+- **File a useful report**: include your OS, GroveFS version, full command, minimal reproduction steps, and relevant logs; redact secrets and user data first.
+- **Develop and test**: read [CONTRIBUTING.md](CONTRIBUTING.md) and the [extension-development section of the User Guide](USAGE.en.md#16-internal-mechanism-overview-and-extension-development-for-readers-who-change-the-code), then run the build, tests, and documentation checks.
+- **Code of conduct**: be respectful, specific, and reproducible; report security issues privately according to [SECURITY.md](SECURITY.md), without public keys, tokens, or user data.
 
-项目采用 [Apache License 2.0](LICENSE)。
+GroveFS is licensed under the [Apache License 2.0](LICENSE).
 
 ## Star History
 
 [![Star History Chart](https://api.star-history.com/svg?repos=TechWander/GroveFS&type=Date)](https://star-history.com/#TechWander/GroveFS&Date)
 
-**如果 GroveFS 帮到了你，点个 Star 是最好的支持。**
+**If GroveFS helps you, a Star is the best way to show support.**

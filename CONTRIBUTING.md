@@ -69,7 +69,7 @@ The full checker expects local, gitignored bench recipes and run logs. A clean c
 
 - Use a focused commit message in the form `type(scope): summary`.
 - Common types: `feat`, `fix`, `docs`, `test`, `refactor`, `perf`, and `chore`.
-- Keep both `README.md` and `README.en.md` factually aligned.
+- Keep both `README.md` and `README.zh.md` factually aligned.
 - Keep both `USAGE.md` and `USAGE.en.md` factually aligned.
 - Never invent commands, flags, ports, performance numbers, or release assets.
 - Update `CHANGELOG.md` when a change is user-visible.

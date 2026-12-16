@@ -28,7 +28,7 @@ import re
 import sys
 
 ROOT = sys.argv[1] if len(sys.argv) > 1 else "."
-FILES = ["README.md", "README.en.md", "USAGE.md", "USAGE.en.md",
+FILES = ["README.md", "README.zh.md", "USAGE.md", "USAGE.en.md",
          "docs/docs.html", "docs/deploy.html"]
 INVOC = re.compile(r"(grovefs[\w.]*|\$\w+|\"[^\"]*grovefs[\w.]*\")\s+mount\s")
 CONT = re.compile(r"\\\s*$")

@@ -28,7 +28,7 @@ import sys
 
 DOC_FILES = [
     "README.md",
-    "README.en.md",
+    "README.zh.md",
     "USAGE.md",
     "USAGE.en.md",
     "docs/docs.html",

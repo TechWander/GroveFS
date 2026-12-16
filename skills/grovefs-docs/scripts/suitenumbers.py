@@ -43,7 +43,7 @@ RENAIL = "--renail" in sys.argv
 RENAIL_SELFTEST = "--renail-selftest" in sys.argv
 argv = [a for a in sys.argv[1:] if not a.startswith("--")]
 ROOT = argv[0] if argv else "."
-FILES = ["README.md", "README.en.md", "USAGE.md", "USAGE.en.md",
+FILES = ["README.md", "README.zh.md", "USAGE.md", "USAGE.en.md",
          "docs/docs.html", "docs/deploy.html"]
 
 def is_run(d):

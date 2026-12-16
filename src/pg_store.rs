@@ -6499,7 +6499,7 @@ mod pool_tests {
     /// figure an operator copies out of them is a figure they will deploy.
     const LEDGER_DOCS: [&str; 7] = [
         "README.md",
-        "README.en.md",
+        "README.zh.md",
         "USAGE.md",
         "USAGE.en.md",
         "docs/docs.html",
