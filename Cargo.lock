@@ -1472,7 +1472,7 @@ dependencies = [
 [[package]]
 name = "treedb"
 version = "2.0.0"
-source = "git+https://github.com/TechWander/treedb.git?tag=v2.0.0#1d76b4120b3b3586c9753e6d74a11f97af1be70e"
+source = "git+https://github.com/TechWander/treedb.git?tag=v2.0.0#e9aa22a0acbca1c8f9e0c794f0b81bfeb5c91a80"
 dependencies = [
  "libc",
  "thiserror",
