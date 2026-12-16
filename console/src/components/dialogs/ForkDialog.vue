@@ -15,7 +15,7 @@
   Unchecked, the fork is EMPTY — the shape the CLI's graft workflow starts from,
   which is why the option is offered even though it is the rare case.
 */
-import { ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import type { ViewStats } from '@/types'
 import { useCatalogStore } from '@/stores/catalog'
 import { useOps } from '@/composables/useOps'
@@ -34,15 +34,31 @@ const ui = useUiStore()
 
 const name = ref('')
 const seed = ref(true)
+const instance = ref('')
+
+/* Where the fork's tree lands — a question only a multi-instance PostgreSQL
+   store can answer (SQLite has no instances, and one instance means "next to
+   the base"). The list is the control plane's own registry, read from the same
+   `store.info` snapshot the new-base-view form uses. */
+const instances = computed(() => catalog.storage?.instances ?? [])
+const showInstance = computed(
+  () => catalog.engine === 'postgres' && instances.value.length > 1,
+)
+onMounted(() => {
+  void catalog.loadStorage()
+})
 
 async function run(fail: (msg: string) => void, close: () => void): Promise<void> {
   try {
-    const r = await api('fork.create', {
+    const args: Record<string, unknown> = {
       base: props.stats.name,
       name: name.value.trim(),
       seed: seed.value,
       with_def: true,
-    })
+    }
+    /* Empty means "follow the base view", the CLI's default. */
+    if (showInstance.value && instance.value) args.instance = instance.value
+    const r = await api('fork.create', args)
     close()
     ui.toast(
       t('forked ${a} → ${b} (${n} nodes, ${m} blobs)', {
@@ -82,5 +98,16 @@ async function run(fail: (msg: string) => void, close: () => void): Promise<void
       <input id="fork-seed" v-model="seed" type="checkbox" />
       {{ t('copy the current tree (unchecked: an empty fork to graft into)') }}
     </label>
+    <FieldRow v-if="showInstance" for="fork-instance" :label="'instance'">
+      <select id="fork-instance" v-model="instance">
+        <option value="">{{ t('with the base view') }}</option>
+        <option v-for="i in instances" :key="i.name" :value="i.name">
+          {{ i.placedViews === null ? i.name : `${i.name} — ${i.placedViews} view(s)` }}
+        </option>
+      </select>
+      <template #hint>
+        {{ t('the fork’s tree is created on this instance; holds stay booked with the base view') }}
+      </template>
+    </FieldRow>
   </BaseModal>
 </template>

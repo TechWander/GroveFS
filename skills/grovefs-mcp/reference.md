@@ -194,7 +194,7 @@ then showed up in the next `list_views` as a physical view.)
 | `list_views` | `grovefs view list` |
 | `define_derived_view` | `grovefs view define --name N --base B --rules F` (rules come from a **file**, not inline text) |
 | `alias_view` | `grovefs view alias --name N --real R [--retire OLD]` |
-| `fork_view` | `grovefs view fork --name N --base B [--empty]` — `--empty` is the CLI spelling of `seed:false` |
+| `fork_view` | `grovefs view fork --name N --base B [--empty] [--pg-instance S]` — `--empty` is the CLI spelling of `seed:false`; `instance`/`--pg-instance` needs a multi-instance PG store (§6.2) |
 | `graft_view` | `grovefs view graft --name N --map PLAN\|- [--src S] [--dest P] [--skip-existing]` — a plan file, or `-` to read the plan from stdin |
 | `remove_view` | `grovefs view rm --name N` |
 

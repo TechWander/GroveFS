@@ -720,6 +720,13 @@ enum Cmd {
         /// it (govern its views through this server with `--meta-server`).
         /// Any other `scheme://` URI is refused at startup — it is never
         /// silently served by SQLite.
+        /// A `file:/path/instances.conf` registry names several PostgreSQL
+        /// instances, one per line: `name = postgres://…`, or
+        /// `name | host[:port] | user | password | database` (a missing port
+        /// means 5432; `#` starts a comment). The FIRST entry carries the
+        /// control plane and the view → instance placement table; each
+        /// instance holds the trees placed on it (`view create` /
+        /// `view fork --pg-instance NAME`).
         #[arg(long = "meta-store", value_name = "URI")]
         store: Option<String>,
         /// Retire a view's cached metadata engine — its PG connection pool
@@ -1001,6 +1008,9 @@ enum Cmd {
         /// definitions and the
         /// meta-server's own resolver read/write ONE system of record. Must
         /// match the `meta-server --meta-store` this root is served by.
+        /// A `file:/path/instances.conf` registry (the `meta-server --meta-store`
+        /// form) names the instances `view create` / `view fork --pg-instance`
+        /// select by registry name.
         #[arg(long = "meta-store", value_name = "URI")]
         store: Option<String>,
         /// Govern the REMOTE deployment served by `meta-server --control-listen
@@ -1780,9 +1790,19 @@ enum ViewAction {
     /// definition). Both metadata backends can fork: SQLite copies a `.db`
     /// file's rows, PostgreSQL copies one `grovefs_v_<hex>` schema into another
     /// — each in one transaction.
+    ///
+    /// With a multi-instance PostgreSQL store (`--meta-store file:/path/…`)
+    /// `--pg-instance` places the fork's tree on another instance of the store
+    /// (a shard database): the tree lives there, while the base's own instance
+    /// keeps the fork's ledger holds, and the placement row on the control
+    /// instance records both. Such a fork cannot be grafted into or moved, and
+    /// every meta-server and CLI that opens it must be a build that knows the
+    /// placement's `ledger_instance` column: an older member would book those
+    /// holds on the shard's own ledger. Remove cross-instance forks before
+    /// downgrading, then run `refs rebuild`.
     #[command(
         about = "Fork a base into an independent metadata tree.",
-        after_help = "EXAMPLES\n  grovefs view --meta-dir /meta fork --name alice-exp --base alice"
+        after_help = "EXAMPLES\n  grovefs view --meta-dir /meta fork --name alice-exp --base alice\n  grovefs view --meta-store file:/etc/grovefs/instances.conf fork --name alice-exp --base alice --pg-instance shard2"
     )]
     Fork {
         /// Name of the new fork (an independent metadata tree).
@@ -1797,6 +1817,13 @@ enum ViewAction {
         /// semantics; only the initial row set differs.
         #[arg(long)]
         empty: bool,
+        /// With a multi-instance PostgreSQL store (`--meta-store file:/path/…`)
+        /// the instance (registry name) to place the fork's tree on. Without it
+        /// the fork lands next to its base; naming the base's own instance is
+        /// the same thing. The fork's ledger holds stay booked on the base's
+        /// instance. Not for `--empty` (graft cannot write that ledger).
+        #[arg(long = "pg-instance", value_name = "NAME")]
+        pg_instance: Option<String>,
     },
     /// Graft entries of view `--src` into fork `--name`, at arbitrary
     /// destinations and under new names. One plan line per entry:
@@ -5216,12 +5243,22 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
                         .map_err(|e| format!("cannot read rules file {}: {e}", rules.display()))?;
                     print_outlines(grovefs::mcp::define_view(&*ctrl, &name, &src_base, &text)?);
                 }
-                ViewAction::Fork { name, base, empty } => {
+                ViewAction::Fork {
+                    name,
+                    base,
+                    empty,
+                    pg_instance,
+                } => {
                     // Same shared implementation as the MCP `fork_view` tool
                     // (validation, tree seeding, ledger booking, definition
-                    // slot); `--empty` only changes how many rows it starts with.
+                    // slot); `--empty` only changes how many rows it starts
+                    // with, `--pg-instance` which instance holds the tree.
                     print_outlines(grovefs::mcp::fork_view_seeded(
-                        &*ctrl, &name, &base, !empty,
+                        &*ctrl,
+                        &name,
+                        &base,
+                        !empty,
+                        pg_instance.as_deref(),
                     )?);
                 }
                 ViewAction::Graft {

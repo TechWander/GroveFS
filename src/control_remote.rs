@@ -744,14 +744,23 @@ impl ControlStore for RemoteControlStore {
             .unwrap_or(false))
     }
 
-    fn create_fork_tree(&self, base: &str, name: &str, seed: bool) -> Result<ForkStats, String> {
+    fn create_fork_tree(
+        &self,
+        base: &str,
+        name: &str,
+        seed: bool,
+        instance: Option<&str>,
+    ) -> Result<ForkStats, String> {
         // The server performs the copy; a backend that cannot fork answers with
         // its own refusal text, which is what the caller prints. Nothing is
         // re-derived here — the point of the control plane is ONE verdict.
-        let r = self.ctl.call(
-            "fork.create",
-            json!({"base": base, "name": name, "seed": seed}),
-        )?;
+        // `instance` travels under the same key `view create` uses (the server
+        // is the only holder of the registry, so the name is checked there).
+        let mut args = json!({"base": base, "name": name, "seed": seed});
+        if let Some(inst) = instance {
+            args["instance"] = json!(inst);
+        }
+        let r = self.ctl.call("fork.create", args)?;
         Ok(ForkStats {
             nodes: count_field(&r, "nodes")?,
             blobs: count_field(&r, "blobs")?,

@@ -781,6 +781,7 @@ error: view 'team' is governed by an alias — mount the alias name instead (`gr
 | --- | --- | --- |
 | `grovefs view --meta-dir D fork --name V --base B` | V=新 fork 名,B=本地 SQLite 物理基视图名 | 建 `D/meta/B/V/V.db`(nested 默认;复制 B 的目录项)并写同目录的 `D/meta/B/V/V.layout`(内容仅 `fork B`;flat 下才是顶层 `D/meta/V/V.db` + `D/meta/views/V.layout`);此后两边各自演化,基视图之后新增的名字不会注入已建 fork |
 | `… fork --name V --base B --empty`(MCP:`fork_view` 传 `seed:false`) | `--empty`=只建根、不复制目录项 | 仍写 `fork B` 定义、挂载语义完全一致,但树里只有根行;随后用「接枝」(`graft`,下一小节)按需装入挑选过的子集——字节依旧零复制 |
+| `… fork --name V --base B --pg-instance S`(PG 多实例档,`--meta-store file:…`) | S=实例注册表里的名字;省略即落基视图所在实例 | 树的整棵复制改走「源库快照 → 目标库单事务逐行写入」,`data_ref` 的持有数记回**基视图所在实例**的账本,放置表写 `V → S` 与 `ledger_instance = 基视图所在实例` 两行;挂载解析与另两档一致(§6.2) |
 
 ```bash
 $ grovefs view --meta-dir $BASE fork --name lab --base team
@@ -808,6 +809,8 @@ $ ls /mnt/team/docs/2026               # a1.md a2.md a3.md —— fork 里的整
 ```
 
 语义与守卫:`view fork` 拒绝 `name == base`、拒绝目标名已有定义或已有物理 db、拒绝基名本身有定义(派生/别名/fork 不能当基)、拒绝基名在该 store 里没有物理树(同一条守卫,“树在哪”按档各自回答:SQLite 找 `meta/<base>/<base>.db`、PG 找路由到的那个实例里的 `grovefs_v_<hex>` schema、treedb 问引擎里放置到哪个实例装着它,拒因里的 store 描述由 store 自己填);`alias` 拒绝指向 fork(fork 是树身份,不是公开名——给它发 key 用 `apikey create --view lab`),`import` 拒绝 fork 目标。**结构面可写、内容面只读**:`mkdir`/`rename`/`unlink`/`symlink`/`link`/`chmod`/空对象 `create` 放行,`write`/`truncate` 一律 `EROFS`;fork 身份由 `M_OPEN` 回包第 3 个标志字节告知客户端,内容写门装在客户端 FUSE 层——每一次挂载都经服务端,所以这一判对所有挂载一致。删除只摘 fork 自己的 `node` 行:共享对象由跨视图账本判定,只有**最后一个持有视图**摘名后才真正回收;`view rm --name <fork>` 删定义 + 自己那棵 `<name>.db`(+WAL/SHM)并 `refs rebuild` 重算账本,基视图与字节分毫不动。诚实边界:内容写门是**客户端门**,绕过 FUSE 直连 data-server 的 raw 协议客户端仍能写字节——硬边界仍是服务端 token+API key(§6)。可见性:`view list` 同时列出定义槽(派生/别名/fork)与**裸基视图**(无定义的物理树);`apikey list --view V` 只列能开 V 的 key(纯别名也匹配绑定到真实名的 key),并汇总未绑定 key 数。e2e 见 `fork`/`forksrv` 套件(含 `--empty` 空种子与 `view graft` 接枝;断言数以 `.build-bin/run_all.sh` 当轮板报为准)。
+
+**多实例 PG:fork 落分片(`view fork --pg-instance NAME`)**——整树复制仍在**一个**实例内完成,但树与账本可以分家:源树读自基视图所在实例(RepeatableRead 快照),目录项经网络逐行搬进目标实例新建的 `grovefs_v_<hex>` schema(单事务,失败即 `DROP SCHEMA` 回滚,放置行不动),每个 `data_ref` 的持有数记回**基视图所在实例**的 `grovefs_refs.holders`(账本单实例、从不拆分),最后在主库放置表写两样:`view_placement.instance`(树的家)与可空列 `ledger_instance`(账本的家)。挂载与另两档一致:客户端只连 meta-server,服务端 `M_OPEN` 先查放置行把 fork 解析到目标实例,此后 unlink/rename/link 的记账全部回主库——目标实例的账本里不会出现这个 fork 的任何一行。守卫:跨库 fork 不可 `graft`(接枝只在一个库内复制名字)、不可 `view move`(树挪走账本就断),其**基视图也不可 `move`**(持有会留在不再被删除路径咨询的实例上)——三条都点名 fork 拒绝;`--empty` 与 `--pg-instance` 同用被拒(空 fork 靠 `graft` 填充,而 graft 不出库)。`refs rebuild` 的口径随之:跨库 fork 的持有计入**账本所在实例**、不计入树所在实例,替它在树所在库里写的行会被清掉。部署内所有 meta-server 与 CLI 需用同一构建并认识放置表的 `ledger_instance` 列——不认识它的成员会把这棵 fork 的持有记进分片自己的账本,删除路径据此判 freed;缩容/回滚前先删跨库 fork 再 `refs rebuild`。放置行只存实例名:改注册表里的名字前先处理引用(`ledger_home` 找不到名字时硬报错,不静默退化)。跨库 fork 的账本记账按视图池化连接(最多保留 4 条空闲会话,`pg_stat_activity` 里以 `application_name='grovefs-ledger'` 可见):逐 blob 记账不再各开一条连接;被服务端掐断的空闲会话在下一次记账时换新,而释放不重试——回复丢失时宁可让持有暂留(`refs rebuild` 可清),也不冒误放仍被引用字节的风险。实测见 `fork_shard` 套件(连不上两个真库时自跳过)。
 
 #### 定制 fork 视图:从建到删的七个动作
 
@@ -845,7 +848,7 @@ grovefs mount --view F -m /mnt/F2 --manager MGR --roster-key-file KEY --layout h
 | 让不同团队看到不同形状 | 同一 fork 多挂载点各配 `--layout`;或再 fork 一份 | `--layout` 是客户端显示层,**不是安全边界** |
 | 跟随基树的新增/改名 | **不支持**;重新 fork(蓝绿换名) | fork 是**时间点快照**(§2.4) |
 | 在 fork 里上传新文件 | `touch` 空文件放行;写内容 `EROFS` | 内容门是客户端门,硬边界仍是服务端 token/key |
-| 基视图在 PG 上 | `view fork` 同样可用 | PG 跨 schema `INSERT … SELECT`;字节经共享账本,与 SQLite 同契约(`forksrv` 实证)。treedb 档走引擎侧 `copy_tree`,种在基所在的那个实例上;该档下 `view list` 按引擎清单列出这棵 fork,`view rm` 也按引擎落点删它,`M_OPEN` 同样把 fork 名交给引擎逐台问(`find_tree_home`),所以挂载与另两档同语义——结构写放行、内容写 `EROFS`;`view graft` 报「no source tree <meta-dir>/meta/<B>/<B>.db — a graft copies names out of a LOCAL SQLite view」(§15.9) |
+| 基视图在 PG 上 | `view fork` 同样可用 | PG 跨 schema `INSERT … SELECT`;字节经共享账本,与 SQLite 同契约(`forksrv` 实证)。多实例档加 `--pg-instance S` 时整树复制改走「源库快照 → 目标库逐行写入」,持有仍记回基视图所在实例(§6.2);`graft` 与 `view move` 对这类 fork 拒绝。treedb 档走引擎侧 `copy_tree`,种在基所在的那个实例上;该档下 `view list` 按引擎清单列出这棵 fork,`view rm` 也按引擎落点删它,`M_OPEN` 同样把 fork 名交给引擎逐台问(`find_tree_home`),所以挂载与另两档同语义——结构写放行、内容写 `EROFS`;`view graft` 报「no source tree <meta-dir>/meta/<B>/<B>.db — a graft copies names out of a LOCAL SQLite view」(§15.9) |
 | 把 fork 当公开名/别名 | 不行,`alias` 拒绝指向 fork | fork 是树身份;要公开名用 `apikey create --view F` |
 | 迁到另一台机器 | `view export --view F` + `import --as-fork B` | 字节另行 `rsync blocks/`(§3.4.2) |
 | 删掉 fork 连带回收字节 | `view rm --name F` | 只有账本归零的字节才真正回收;`--base` 对 fork 会被拒 |
@@ -1071,7 +1074,7 @@ e2e:`migrate` 套件把这条链在两棵本地 SQLite 树之间逐条断言(74 
 
 **导入的原子性**:先在 `D/meta/.V.import-<pid>-<时间>` 建临时树,全部行与校验通过、WAL 合并后才 `rename` 到 `D/meta/V/V.db`——坏文件/悬挂父节点/计数不符/失败的 `--replace` 都不会破坏旧树(旧树要么原样、要么完整换成新树,没有中间态)。
 
-**守卫**:虚拟名(别名/派生)没有自己的树,`export` 直接拒绝并提示导出其物理基;输出文件已存在需 `--force`;导入目标已有定义槽先 `view rm`;表头 format/version 不符、根节点不是 `id=1` 的目录、悬挂父节点、表头计数与正文不符均整单拒绝;`--as-fork` 要求基视图在**目标机上**已存在、且基名本身没有定义。
+**守卫**:虚拟名(别名/派生)没有自己的树,`export` 直接拒绝并提示导出其物理基;输出文件已存在需 `--force`;导入目标已有定义槽先 `view rm`;表头 format/version 不符、根节点不是 `id=1` 的目录、悬挂父节点、表头计数与正文不符均整单拒绝;`--as-fork` 要求基视图在**目标机上**已存在、且基名本身没有定义;跨库 fork 的 dump 只带树的名字空间:在目标存储 `import --as-fork B` 回放成同库 fork(账本家在导入实例),不回放 `ledger_instance`。
 
 **迁移的拓扑约束(数据分布,不是硬件绑定)**:
 
@@ -1165,7 +1168,7 @@ docs  photos
 {"kind":"derived","base":"team","hide":1,"only":0,"reloc":0,"definition":"base team\nhide /photos/private","mount":"read-only (virtual shape; writes go to the base view)"}
 ```
 
-十个工具与参数:治理八个——`list_views`(可选 `db_path`)、`define_derived_view`(`name`/`base`/`rules`,后者为内联规则文本)、`alias_view`(`name`/`real`/可选 `retire` 原子轮换)、`fork_view`(`name`/`base`,可选 `seed`——`false` 只建一个空树根,把“拷不拷目录项”交给调用方;把基视图目录项复制成独立元数据树——结构可写、内容 EROFS)、`graft_view`(`name`/`map` 计划文本,可选 `src`(缺省取 fork 定义的基名)/`dest`/`skip_existing`——把别的视图里点名的条目(源为目录则连整棵子树)接进目标视图的任意位置,逐条改名,字节零复制、整份计划一个事务),`remove_view`(`name`,删 fork 时连同其自己的树)、`preview_rules`(`rules`,干跑校验动词语法不写盘)、`validate_definition`(`name`/`base`/`rules`,发布前把整副定义走完 define 的全部治理守卫——非法名、名与基同名、遮蔽物理 db、覆盖纯别名、规则语法——拒绝时回与真实发布逐字节相同的文案、接受时回 JSON 判定,绝不写盘);只读探查两个——`list_view_tree`(`view` 或 `base`+`rules` 模拟,可选 `path`/`depth`/`max`/`db_path`;渲染挂载实际所见的路径清单,可经已发布透镜或不落盘模拟一副规则)、`get_view`(`name`,返回单个定义的原始 `definition` 文本与计数)。同一套治理再以 MCP 其余常用方法面二次暴露,复用**完全相同的渲染器**,故资源/提示/补全与工具结果逐字节一致:**资源** `resources/list`/`resources/templates/list`/`resources/read` 把视图与手册作为可附着上下文——`grovefs://guide` 原样回分节操作手册、`grovefs://views` 回与 `list_views` 相同的快照、`grovefs://view/<name>/definition`(原样治理文本)与 `/tree`(挂载实见的清单,模板带 `{?path,depth,max}`,与 `list_view_tree` 的参数同义——大树可一次只附一个子树,被界剪断时 `truncated:true`);**提示** `prompts/list`/`prompts/get` 提供两副参数化治理剧本(`reshape-view` 取 `base`/`goal`、`rotate-alias` 取 `real`/`new`/`old`);**补全** `completion/complete` 按 `ref` 角色感知(`reshape-view.base` / `rotate-alias.real` 只给物理视图,`rotate-alias.new`/`old` 只给别名,其余给全部视图名);**日志** `logging/setLevel` 设会话阈值后,服务端在每次应答调用后按严重度(成功 `info`、失败 `warning`)推送 `notifications/message`,`data` 带方法与被操作对象(如 `tools/call list_views ok`)。面向运行时的元数据:每个工具带 `title` 与 `annotations`(`readOnlyHint` 标出 `list_views`/`preview_rules`/`validate_definition`/`list_view_tree`/`get_view`,`destructiveHint` 只给 `alias_view`/`remove_view`);四个回 JSON 的工具带 `outputSchema`,结果同时给 `structuredContent`;`initialize` 的 `instructions` 分七节(Discover/Reshape/Curate/Validate before publishing/Golden order/Beyond tools/Mechanics),客户端注入上下文即可照做。协议细节补一条:按 `2025-06-18`/`2025-03-26`/`2024-11-05` 协商,不认识的版本回 `2025-06-18`;`arguments` 也接受 JSON 字符串;缺参附 `(tool 'x' requires: …)`、工具名打错附 `did you mean '…'?` 与 `available:` 清单。语义:全部治理守卫照常适用(派生挂载只读、别名期间真实名拒挂、`--retire` 先写后删、fork 结构写放行/内容 EROFS;改定义的热生效发生在 `meta-server` 一侧,挂载在 `M_OPEN` 解析一次)。协议细节:通知(无 id)一律不作答;非法帧回 `-32700` 后继续服务;缺参与未知工具按 MCP 惯例回 `isError` 而非协议错误。`db_path` 默认取 `grovefs mcp --meta-dir`(回退 `--home`),也可逐调用覆盖。e2e 见 `mcp` 套件(78 条断言:握手能力面声明与协议协商/发现(`instructions` 逐个点名十工具且分节、`title`+`annotations`+`outputSchema`)/内联规则换形/路径探查与形状预览/发布前干跑校验/别名轮换/空 fork `seed:false` + `graft_view` 接枝/接枝守卫面 11 条拒绝原文(自接·空计划·`..`·根路径·基视图缺 `src`·目标或源为派生/别名·无名树·非法名·重名整批回滚·`skip_existing` 跳过)/CLI 同文案/资源枚举与读取(含 `grovefs://guide`、`grovefs://views`、树查询参数下钻与 `max` 截断)/提示实例化/按 `ref` 角色感知的视图名补全/`structuredContent` 与文本一致/未知工具建议与缺参提示/日志阈值→通知且 `data` 带工具名/协议错误路径)。智能体侧的接线手册（英文，便于国际化部署）已随仓库沉淀为一个项目 skill(`skills/grovefs-mcp/`):`SKILL.md`(拉起方式、十工具参数表、黄金工作流、逐个确切拒绝文案表、硬边界)、`reference.md`(完整方法面/鉴权门矩阵/错误码/落盘效果/CLI 对照)、`examples.md`(真实回显),并附两个脚本:`scripts/mcp_call.py`(零依赖 stdio JSON-RPC 客户端,回包分开 stdout/stderr,退出码 0 成功 / 2 协议错误 / 3 工具拒绝 / 4 传输问题)与 `scripts/smoke.sh`(在 `mktemp -d` 的临时存储根上跑完全链路并逐条断言,不碰真实数据)。
+十个工具与参数:治理八个——`list_views`(可选 `db_path`)、`define_derived_view`(`name`/`base`/`rules`,后者为内联规则文本)、`alias_view`(`name`/`real`/可选 `retire` 原子轮换)、`fork_view`(`name`/`base`,可选 `seed`——`false` 只建一个空树根,把“拷不拷目录项”交给调用方;把基视图目录项复制成独立元数据树——结构可写、内容 EROFS；多实例 PG 档另可选 `instance`(树落该实例,持有仍记基视图所在实例)、`graft_view`(`name`/`map` 计划文本,可选 `src`(缺省取 fork 定义的基名)/`dest`/`skip_existing`——把别的视图里点名的条目(源为目录则连整棵子树)接进目标视图的任意位置,逐条改名,字节零复制、整份计划一个事务),`remove_view`(`name`,删 fork 时连同其自己的树)、`preview_rules`(`rules`,干跑校验动词语法不写盘)、`validate_definition`(`name`/`base`/`rules`,发布前把整副定义走完 define 的全部治理守卫——非法名、名与基同名、遮蔽物理 db、覆盖纯别名、规则语法——拒绝时回与真实发布逐字节相同的文案、接受时回 JSON 判定,绝不写盘);只读探查两个——`list_view_tree`(`view` 或 `base`+`rules` 模拟,可选 `path`/`depth`/`max`/`db_path`;渲染挂载实际所见的路径清单,可经已发布透镜或不落盘模拟一副规则)、`get_view`(`name`,返回单个定义的原始 `definition` 文本与计数)。同一套治理再以 MCP 其余常用方法面二次暴露,复用**完全相同的渲染器**,故资源/提示/补全与工具结果逐字节一致:**资源** `resources/list`/`resources/templates/list`/`resources/read` 把视图与手册作为可附着上下文——`grovefs://guide` 原样回分节操作手册、`grovefs://views` 回与 `list_views` 相同的快照、`grovefs://view/<name>/definition`(原样治理文本)与 `/tree`(挂载实见的清单,模板带 `{?path,depth,max}`,与 `list_view_tree` 的参数同义——大树可一次只附一个子树,被界剪断时 `truncated:true`);**提示** `prompts/list`/`prompts/get` 提供两副参数化治理剧本(`reshape-view` 取 `base`/`goal`、`rotate-alias` 取 `real`/`new`/`old`);**补全** `completion/complete` 按 `ref` 角色感知(`reshape-view.base` / `rotate-alias.real` 只给物理视图,`rotate-alias.new`/`old` 只给别名,其余给全部视图名);**日志** `logging/setLevel` 设会话阈值后,服务端在每次应答调用后按严重度(成功 `info`、失败 `warning`)推送 `notifications/message`,`data` 带方法与被操作对象(如 `tools/call list_views ok`)。面向运行时的元数据:每个工具带 `title` 与 `annotations`(`readOnlyHint` 标出 `list_views`/`preview_rules`/`validate_definition`/`list_view_tree`/`get_view`,`destructiveHint` 只给 `alias_view`/`remove_view`);四个回 JSON 的工具带 `outputSchema`,结果同时给 `structuredContent`;`initialize` 的 `instructions` 分七节(Discover/Reshape/Curate/Validate before publishing/Golden order/Beyond tools/Mechanics),客户端注入上下文即可照做。协议细节补一条:按 `2025-06-18`/`2025-03-26`/`2024-11-05` 协商,不认识的版本回 `2025-06-18`;`arguments` 也接受 JSON 字符串;缺参附 `(tool 'x' requires: …)`、工具名打错附 `did you mean '…'?` 与 `available:` 清单。语义:全部治理守卫照常适用(派生挂载只读、别名期间真实名拒挂、`--retire` 先写后删、fork 结构写放行/内容 EROFS;改定义的热生效发生在 `meta-server` 一侧,挂载在 `M_OPEN` 解析一次)。协议细节:通知(无 id)一律不作答;非法帧回 `-32700` 后继续服务;缺参与未知工具按 MCP 惯例回 `isError` 而非协议错误。`db_path` 默认取 `grovefs mcp --meta-dir`(回退 `--home`),也可逐调用覆盖。e2e 见 `mcp` 套件(78 条断言:握手能力面声明与协议协商/发现(`instructions` 逐个点名十工具且分节、`title`+`annotations`+`outputSchema`)/内联规则换形/路径探查与形状预览/发布前干跑校验/别名轮换/空 fork `seed:false` + `graft_view` 接枝/接枝守卫面 11 条拒绝原文(自接·空计划·`..`·根路径·基视图缺 `src`·目标或源为派生/别名·无名树·非法名·重名整批回滚·`skip_existing` 跳过)/CLI 同文案/资源枚举与读取(含 `grovefs://guide`、`grovefs://views`、树查询参数下钻与 `max` 截断)/提示实例化/按 `ref` 角色感知的视图名补全/`structuredContent` 与文本一致/未知工具建议与缺参提示/日志阈值→通知且 `data` 带工具名/协议错误路径)。智能体侧的接线手册（英文，便于国际化部署）已随仓库沉淀为一个项目 skill(`skills/grovefs-mcp/`):`SKILL.md`(拉起方式、十工具参数表、黄金工作流、逐个确切拒绝文案表、硬边界)、`reference.md`(完整方法面/鉴权门矩阵/错误码/落盘效果/CLI 对照)、`examples.md`(真实回显),并附两个脚本:`scripts/mcp_call.py`(零依赖 stdio JSON-RPC 客户端,回包分开 stdout/stderr,退出码 0 成功 / 2 协议错误 / 3 工具拒绝 / 4 传输问题)与 `scripts/smoke.sh`(在 `mktemp -d` 的临时存储根上跑完全链路并逐条断言,不碰真实数据)。
 
 ### 3.5.1 给接口和挂载点上把锁:API key 认证、scope 分区与调用审计(`grovefs apikey`)
 
@@ -1471,7 +1474,7 @@ error: --control-server 10.0.0.5:50111 audits bytes on the DATA SERVERS, so --da
 | 经治理口(任意机器) | 必须在持盘主机(`--meta-dir` / `--meta-store`) |
 | --- | --- |
 | `view create`(含 `--manifest` 文本) / `define` / `alias` / `list` / `rm`(删定义、`--base` 删整棵树) | `mount` / `umount`(挂载点在本机) |
-| `view fork`(整树复制，含 `--empty`) / `graft`(挑选子集 + 改名/`--dest`) | `gc --data-dir R`(就地扫本机 `blocks/` 的 SQLite 专用形态) |
+| `view fork`(整树复制，含 `--empty` / `--pg-instance`) / `graft`(挑选子集 + 改名/`--dest`) | `gc --data-dir R`(就地扫本机 `blocks/` 的 SQLite 专用形态) |
 | `view export` / `import`(分片上下行；本机只有 `--out` 与输入文件) | `du --meta-dir`(本机树文件) |
 | `apikey create` / `list` / `rotate` / `revoke` / `set-ro` / `calls` / `update` / `purge` | |
 | `refs rebuild` | |
@@ -1484,7 +1487,7 @@ error: --control-server 10.0.0.5:50111 audits bytes on the DATA SERVERS, so --da
 | `view create --view V [--manifest F]` | `view.create` | 建基视图(物理树);PG 多实例档可加 `--pg-instance NAME` 钉住落点 |
 | `view define --name lens_D --base B --rules F` | `def.put` | 写一份 lens 定义(同名重写即换形) |
 | `view alias --name bias_A --real R` | `def.put` | 写一份别名定义(同名重写即换指) |
-| `view fork --name F --base B [--empty]` | `fork.create` | 整树复制建 fork(`--empty` 只建根) |
+| `view fork --name F --base B [--empty] [--pg-instance S]` | `fork.create` | 整树复制建 fork(`--empty` 只建根;`--pg-instance` 指定落点,账本仍记基视图所在实例) |
 | `view graft --name F --map PLAN [--src S --dest D] [--skip-existing]` | `fork.graft` | 按计划接枝;**只走 CLI**,网页网关不路由它 |
 | `view rm --name N` / `view rm --base V` | `def.remove` / `fork.drop` / `view.rm_base` | 删定义;fork 名另删它自己的树;`--base` 删整棵基树 |
 | `view list` | `def.list` + `physical.list` | 读侧:定义与物理树各问一次再合并 |
@@ -1892,11 +1895,11 @@ HMAC 是对称的——能验签的客户端也能签,这条强度上限、被 D
   无定义 → X 就是物理视图,直开 `meta/X/X.db`。客户端本地不需要任何规则文件。
 - **同一棵树的三档后端**（逐档说清，这一处最容易写错）：
   - **SQLite（默认）**——`meta-server --meta-dir D`。树、定义、apikey、网页账号与授权、调用审计、跨视图账本**全部**在 `D/meta/` 下：每视图一棵 `D/meta/<view>/<view>.db`，定义是 `D/meta/<基>/*.layout`（nested 默认；flat 则 `D/meta/views/*.layout`），控制面三库在 `D/meta/_control/`。服务端横幅的那一句就是这一档：`one db file per view under <base>/meta/`。
-  - **PostgreSQL**——`meta-server --meta-store <spec>`，`<spec>` 可以是一条 `postgres://…` URI、一个逗号列表 `uri,uri,…`（自动命名 `pg1..pgN`）或一份 `file:/abs/instances.conf` 实例注册表（每行 `名字 = postgres://…`，首条即控制面）。树每视图一个 schema `grovefs_v_<hex(view)>`，多实例时落在**恰好一个**实例上（放置表 `grovefs_control.view_placement`，存实例名不存 URI）；控制面**整层**——视图定义与别名、fork 定义、apikey（`api_keys`）、调用审计（`mcp_calls`）、网页账号与授权（`web_accounts`/`web_grants`）——全在同一个 schema 里，**固定在注册表的首条实例**，跟它们一起进库的还有跨视图账本 `grovefs_refs.holders`；本地 `<meta-dir>` 一份都不落（`--meta-dir` 在这一档只是配置/日志锚点）。包裹 apikey 可逆副本的材料只走 env `GROVEFS_STORE_KEY`，库里读不到连接串也读不到密钥。
+  - **PostgreSQL**——`meta-server --meta-store <spec>`，`<spec>` 可以是一条 `postgres://…` URI、一个逗号列表 `uri,uri,…`（自动命名 `pg1..pgN`）或一份 `file:/abs/instances.conf` 实例注册表（每行 `名字 = postgres://…`，或字段行 `名字 | 主机[:端口] | 账号 | 口令 | 库名`，首条即控制面）。树每视图一个 schema `grovefs_v_<hex(view)>`，多实例时落在**恰好一个**实例上（放置表 `grovefs_control.view_placement`，存实例名不存 URI；`view fork --pg-instance S` 可把 fork 的树钉到另一个实例，而它的账本持有仍记在基视图所在实例，放置行的可空列 `ledger_instance` 指回那里）；控制面**整层**——视图定义与别名、fork 定义、apikey（`api_keys`）、调用审计（`mcp_calls`）、网页账号与授权（`web_accounts`/`web_grants`）——全在同一个 schema 里，**固定在注册表的首条实例**，跟它们一起进库的还有跨视图账本 `grovefs_refs.holders`；本地 `<meta-dir>` 一份都不落（`--meta-dir` 在这一档只是配置/日志锚点）。包裹 apikey 可逆副本的材料只走 env `GROVEFS_STORE_KEY`，库里读不到连接串也读不到密钥。
   - **treedb（实验档，需 `--features treedb` 构建）**——`meta-server --meta-store treedb://host:port[,host:port]`。**只有树进引擎**：基视图与 fork 的元数据树住在 `treedb-server` 进程的 `--dir` 里，逗号列表把**新建**的树摊到「最闲的可写实例」上：判据一处定（副本与答不上来的地址直接排除，其次树数、节点数、累计写 op，全等取列表靠前那台），单实例不探测，名字哈希只在「一台可写的都问不到」时兜底（五条判据的完整论证见 `docs/adr/0004-treedb-load-aware-placement.md`）；已有树靠引擎侧清单（`Op::ListViews`）回答落点，这条规则只在新建那一刻被问一次；“有哪些视图”的权威也在引擎。而**控制面整层留在服务端本地 SQLite**：`StoreKind::Treedb` 的 `control_uri()` 是 `None`，`control_store_for` 因此回到 `<meta-dir>` 的 `FileControlStore`——定义仍是本地 `.layout` 文件（lens/别名在 `meta/<基>/<名>.layout`，fork 定义在 `meta/<基>/<fork>/<fork>.layout`，只是那个目录里没有 `.db`），apikey、网页账号与调用审计在 `meta/_control/{api_keys,web_accounts}.db`（外加 `store.key`）。**跨视图持有账本不在这份本地库里**：treedb 的持有数由引擎逐 op 维护，`_control/` 下也就不会出现 `refs.db`（`refs rebuild` 在该档回「has nothing to do for a treedb store」，§15.9）。另有两处该档的形状要知道：POSIX 记录锁不在那里服务——`lock_op` 直接回 `EPERM`，原文 `treedb locks are per-inode, not per byte-range; POSIX record locks are not served here`，所以 `flock` 在这一档可见地失败；引擎账本里的 `bytes` 恒为 0（size 的权威在数据面 `backend.len(key)`），容量规划要问 `du --data-servers`，别问引擎。这一档没有实例注册表与放置概念（逗号列表就是全部），`--meta-store file:` 形态属于 PG。
   三档由 `--meta-dir` / `--meta-store` 一个旋钮选定，命令形状与拒因不因档位而变；服务端横幅的 `backend_layout()` 就是这三句话的原文来源，网页总览页在 PG/treedb 档由此把「元数据根」改称「本机锚点」。
 - **备份闭环**:**直接备份整个 `meta/` 目录**最稳(v3 `nested` 下 fork 树与派生/别名 `.layout` 都嵌在各基视图目录内,`meta/<view>/<view>.db`、`meta/<基>/*.layout` 一起拷才不会漏;`flat` 下才是顶层 `meta/views/*.layout`),外加 `blocks/` 与控制面 `meta/_control/`(账本 `refs.db` 可用 `grovefs refs --meta-dir D rebuild` 重算)
-  + (按需)`meta/_control/api_keys.db`——PG 后端下一个 `pg_dump` 同时覆盖 `grovefs_v_*` 与 `grovefs_control`,本地只剩 `blocks/` + env 要备——§5.4 给完整清单与停服/热备份两种做法。
+  + (按需)`meta/_control/api_keys.db`——PG 后端单实例下 `pg_dump` 同时覆盖 `grovefs_v_*` 与 `grovefs_control`(多实例逐实例各一份,跨库 fork 的树随所在分片那份),本地只剩 `blocks/` + env 要备——§5.4 给完整清单与停服/热备份两种做法。
 - **定制↔存储的对应**:四种形态的完整对照(命令→生成文件/表、参数、常见坑)见 §3.0;§5.0 的 `.layout` 就是「如何定制视图」的落盘形态(规则四动词见 README
   「视图三问」与 §3.1/§3.2);fork 是唯一会新建物理树的定制方式(`view fork` 拷 `node` 行、字节共享入账本)。
 
@@ -1923,7 +1926,7 @@ $Y mount --view alice --manager 10.0.0.5:50055 --roster-key-file /etc/grovefs/ro
 ### 5.3 删除 / GC
 
 - `unlink`(删除文件)后,视图解除引用,后端据 key 尽力删全部分块;条带 remove 会展开删所有 chunk,**幂等**(残留块可被 GC 清)。
-- **跨视图共享对象的引用账本 `refs`**:一个 `data_ref` 命名唯一一个底层对象,却可能被多个物理视图同时挂着名字(`view fork` 与 `view export/import --as-fork` 复制同一批 `data_ref`、派生视图/别名共享基视图字节;而 `grovefs import` 把同一源文件导进两个视图时各得一个**独立 key**——两处 `blocks/` 都是源文件的硬链接,字节仍是同一 inode、零额外占用,但账本按 key 分别计数)。视图内的引用计数看不见别的视图,单看它会误删他视图仍在引用的对象。故记账落在 `<base>/meta/_control/refs.db`(PG 后端落共享表 `grovefs_refs.holders`):每个视图 ATTACH 该账本,holder 计数与节点增删进**同一个 IMMEDIATE 事务**,跨文件原子提交。物理删除的准确规则是「**该视图内此 key 的最后一个名字被摘除、且全局账本再无其它视图持有**」——只有此时才 `backend.remove`。视图 db 被 out-of-band 删除(`rm meta/x/x.db`、新 `--home`)只会让账本**高估**、对象多留不误删;两档都有这条命令,干的都是「读树重算、不读账本」:`grovefs refs --meta-dir D rebuild`(重写 `meta/_control/refs.db`)、`refs --meta-store postgres://… rebuild`(重写 `grovefs_refs.holders`);方向始终是「多留字节」而不是少算,见 §15.8。账本里没有行的键即该视图私有(空账本不需要任何初始化步骤)。
+- **跨视图共享对象的引用账本 `refs`**:一个 `data_ref` 命名唯一一个底层对象,却可能被多个物理视图同时挂着名字(`view fork` 与 `view export/import --as-fork` 复制同一批 `data_ref`、派生视图/别名共享基视图字节;而 `grovefs import` 把同一源文件导进两个视图时各得一个**独立 key**——两处 `blocks/` 都是源文件的硬链接,字节仍是同一 inode、零额外占用,但账本按 key 分别计数)。视图内的引用计数看不见别的视图,单看它会误删他视图仍在引用的对象。故记账落在 `<base>/meta/_control/refs.db`(PG 后端落共享表 `grovefs_refs.holders`):每个视图 ATTACH 该账本,holder 计数与节点增删进**同一个 IMMEDIATE 事务**,跨文件原子提交。物理删除的准确规则是「**该视图内此 key 的最后一个名字被摘除、且全局账本再无其它视图持有**」——只有此时才 `backend.remove`。视图 db 被 out-of-band 删除(`rm meta/x/x.db`、新 `--home`)只会让账本**高估**、对象多留不误删;两档都有这条命令,干的都是「读树重算、不读账本」:`grovefs refs --meta-dir D rebuild`(重写 `meta/_control/refs.db`)、`refs --meta-store postgres://… rebuild`(重写 `grovefs_refs.holders`;多实例档逐实例重算,落在 A、账本记在 B 的 fork 只计入 B——它的持有属于 B 那本账,A 里替它写的行会被清掉,§6.2);方向始终是「多留字节」而不是少算,见 §15.8。账本里没有行的键即该视图私有(空账本不需要任何初始化步骤)。
 
 ### 5.4 备份与迁移
 
@@ -2164,23 +2167,23 @@ $Y meta-server --meta-store postgres://user:pw@10.0.0.9:5432/grovefs --listen 0.
 
   这五条声明写在**视图自己 schema 的 `ctrl` 表**里（`pg_write_warm`/`pg_write_max`/`pg_read_warm`/`pg_read_max`/`pg_pool_idle_secs`），因此：随 `view move` 一起迁移，不额外建表、不打扰单实例部署的零查询路径，也不把任何凭据写进库。`--write N:M` 里 `M < N` 直接拒绝（`error: ceiling 2 is below floor 8 — the floor is always retained, raise the ceiling or drop it`），未建过的视图名也拒绝——**绝不会因为打错名字顺手 mint 一个 schema**。生效时机是视图的下一次引擎 open：`meta-server` 打开引擎时先读视图声明、再按视图自己的地板预填（不会先把进程地板拨满再等回收），读不到或读法不合法就静默沿用进程默认（fail-safe）。fork 型视图是这条命令的主用户：内容写被 `EROFS` 挡住（§3.4.1），写地板 1–2 条足够，而 `view fork`/`import` 突发仍能爬到上限。
 - **写路径也缓存 prepared statement**：读路径每连接缓存 ≤16 条（上面 §8），写路径对等——每个写连接缓存 ≤32 条（`WRITE_STMT_CACHE_CAP`，`INSERT`/按名 `lookup`/`DELETE`/`SET ino`/四种 `setattr`/`rename`/锁 op/三条账本语句）。`tokio-postgres`/`postgres` 0.19 **没有** `prepare_cached`，所以缓存是自建的：`WriteConn` 持有 `HashMap<String, Statement>`，`WriteTx` 用固有方法遮蔽 `Transaction::query/execute`，**事务体内的 SQL 一字不改**即命中缓存；预编译语句在 `COMMIT`/`ROLLBACK` 后仍存活（实测），只有 DDL 改了结果类型才会报 `0A000`，此时驱逐该条并回落一次 unnamed。实测（`bench_pg_conc.sh`，N∈{1,4,8}、T=8、6s、默认 `sync_commit=on`，两轮）：FUSE 台架写吞吐 **3,048–3,118 / 4,784–5,202 / 4,518–4,680 ops/s**；缓存是代码内置的（`WRITE_STMT_CACHE_CAP`，没有开关），对照组是同台架、同一 op 序列、无缓存构建的读数 **2,556–2,577 / 4,131–4,200 / 3,350–3,497**，单连接一次事务 577–670µs → 316–330µs，即 N=1 +18–21%、N=4 +15–24%、N=8 **+30–36%**，叠加 `GROVEFS_PG_SYNC_COMMIT=off` 只在 N=4 稳定有益（5,225 → 6,142，+18%；N=1/N=8 在抖动内，见 §8）；争用用例 180/180 单一赢家，`test_pg.sh` 95/95。
-- **多个 PG 实例：实例注册表 + 视图放置（解决连接数上限）**：PG 档每活跃视图默认占 12 条连接（8 写 + 4 读；把地板调低后按「写地板 + 读地板」计，见上面两条），单个 PG 集群能同时存活的视图数被封在 `max_connections` 里；多实例扩容的答案是**把不同视图放到不同数据库上**（一个视图的树永远只落在一个实例上，不复制），容量随实例数线性增长。`--meta-store` 两种写法：内联逗号列表 `postgres://…/db1,postgres://…/db2`（自动命名 `pg1..pgN`，名字只在列表顺序不变时稳定，适合不再增长的小集合）或 **`file:` 实例注册表**（推荐）：
+- **多个 PG 实例：实例注册表 + 视图放置（解决连接数上限）**：PG 档每活跃视图默认占 12 条连接（8 写 + 4 读；把地板调低后按「写地板 + 读地板」计，见上面两条），单个 PG 集群能同时存活的视图数被封在 `max_connections` 里；多实例扩容的答案是**把不同视图放到不同数据库上**（一个视图的树永远只落在一个实例上，不复制），容量随实例数线性增长。`--meta-store` 两种写法：内联逗号列表 `postgres://…/db1,postgres://…/db2`（自动命名 `pg1..pgN`，名字只在列表顺序不变时稳定，适合不再增长的小集合）或 **`file:` 实例注册表**（推荐；每行两种写法之一：`名字 = postgres://…` 的 URI 行，或 `名字 | 主机[:端口] | 账号 | 口令 | 库名` 的字段行）：
 
   ```text
-  # /etc/grovefs/instances.conf  — 每行 `名字 = postgres://…`，`#` 注释；第一条 = 控制面
+  # /etc/grovefs/instances.conf  — 每行 `名字 = postgres://…` 或 `名字 | 主机[:端口] | 账号 | 口令 | 库名`；`#` 注释；第一条 = 控制面
   main  = postgres://grove:pw@10.0.0.1:5433/grovefs
-  team1 = postgres://grove:pw@10.0.0.2:5433/grovefs
+  team1 | 10.0.0.2:5433 | grove | pw | grovefs
   ```
 
-  注册表把凭据留在文件里（不进 argv、不进 journal、不进库——放置表只存**名字**），并给每个实例一个稳定名字供放置表引用。注册表读不了 = fail-fast 拒绝启动，绝不静默降级；meta-server 启动横幅会打印 `N PG instance(s) [main, team1] — control plane on 'main'`（只有名字，没有 URI）。
+  注册表把凭据留在文件里（不进 argv、不进 journal、不进库——放置表只存**名字**），并给每个实例一个稳定名字供放置表引用。字段行与 URI 行等价：实例名限 1–24 字节的 `[A-Za-z0-9_-]`，地址是裸 `host[:port]`（不写 `postgres://`，`/ @ ? #` 与空白非法，裸 IPv6 要加 `[]`），省端口即 5432，口令按 RFC3986 百分号编码（`@` `:` `/` `%` 必须转义）；任一行的坏字段都在**行号**上报错并拒绝启动——不会把一行解析失败的注册表当成少了一个实例继续跑。注册表读不了 = fail-fast 拒绝启动，绝不静默降级；meta-server 启动横幅会打印 `N PG instance(s) [main, team1] — control plane on 'main'`（只有名字，没有 URI）。
 
   **记录各存在哪里（全貌与逐表结构见 docs/docs.md §24.2/§24.3）**：PG 档只有元数据入库——控制面实例（注册表首条，代码 `PgBook::control()`）独占 `grovefs_control.*`（`view_defs` / `api_keys` / `mcp_calls` / `view_placement` / `web_accounts` / `web_grants`）；每个实例（含控制面）各持一本 `grovefs_refs.holders` 账本，外加落在它上面的那些 `grovefs_v_<hex>` schema——每个物理树 schema 里就三张表：`node`（节点元数据，根行钉死 id=1）、`ctrl`（`epoch` + 五条连接池声明键 `POOL_CTRL_KEYS`，随 `view move` 一起搬）、`locks`（POSIX 记录锁），DDL 由 `ensure_schema` 在引擎 open 时幂等建立。schema 名 = `grovefs_v_` + 视图名原始字节的 lowercase hex（`schema_for`）：字符集收敛到 `[0-9a-f]`，无法用引号/点伪造（注入面在编码这一步就被掐掉），PG 63 字节标识符上限换算成视图名 ≤ 25 字节、超长点名拒绝。内容字节从不进 PG，仍逐 data-server 各存各的 `blocks/`；派生视图/别名不占 schema、不开引擎，连接成本为 0（计费口径是「活跃物理树 × 地板」）。
 
-  **放置**：`view create` 自动选**放置数最少**的实例（并列取注册表顺序）；`view create --pg-instance team1` 显式钉住（管理台「新建基视图」的下拉做同一个决定，§3.5.3；`view move` 是另一个改写放置行的入口，见下）；fork 跟随基视图、`import` 自动放置、`view rm` 忘记放置行。放置表 `grovefs_control.view_placement` 在控制面实例上，`write`/`delete` 与控制面 DDL 同一把 advisory lock 序列化。**挂载怎么找到对库**：客户端永远只连 meta-server，不感知实例——meta-server 在 `M_OPEN` 时经放置表把视图解析到实例，由**服务端**向各实例扇出 PG 连接（所以担心的「都经一个服务的负载」只是元数据 RPC 负载，本来就是轻量路径；PG 连接不是经它中转的，是它替你选路）。视图→实例的解析顺序：放置行 → **扩容自愈**（无行但 schema 在控制面实例上 = 单实例升注册表前的旧视图，pin 回原库一次）→ 老哈希分片部署的 FNV-1a 回退（见 `probe_pg_shard.sh`）；控制面不可达时**拒绝而非猜**——猜错库会种下没人再找得到的 schema。单 URI 原样透传，一实例部署零额外查询。
+  **放置**：`view create` 自动选**放置数最少**的实例（并列取注册表顺序）；`view create --pg-instance team1` 显式钉住（管理台「新建基视图」的下拉做同一个决定，§3.5.3；`view move` 是另一个改写放置行的入口，见下）；fork 默认跟随基视图（**`view fork --pg-instance S`** 可把树钉到另一个实例：放置行两列 `instance` / `ledger_instance`，后者指回基视图所在实例，见 §3.4.1）、`import` 自动放置、`view rm` 忘记放置行。放置表 `grovefs_control.view_placement` 在控制面实例上，`write`/`delete` 与控制面 DDL 同一把 advisory lock 序列化。**挂载怎么找到对库**：客户端永远只连 meta-server，不感知实例——meta-server 在 `M_OPEN` 时经放置表把视图解析到实例，由**服务端**向各实例扇出 PG 连接（所以担心的「都经一个服务的负载」只是元数据 RPC 负载，本来就是轻量路径；PG 连接不是经它中转的，是它替你选路）。视图→实例的解析顺序：放置行 → **扩容自愈**（无行但 schema 在控制面实例上 = 单实例升注册表前的旧视图，pin 回原库一次）→ 老哈希分片部署的 FNV-1a 回退（见 `probe_pg_shard.sh`）；控制面不可达时**拒绝而非猜**——猜错库会种下没人再找得到的 schema。单 URI 原样透传，一实例部署零额外查询。
 
-  语义不变量：`view list` 跨实例合并；`refs --meta-store … rebuild` **逐实例重算后求和**（不再拒绝多实例）；服务端 `gc`（`gc.scan`/`gc.apply`）**跨实例并集扫描**，所有实例的账本与树都数完才判孤儿；fork/graft 的源与目标必须在同一实例（一条 `INSERT … SELECT` 跨不了库），不同实例会点名两个落点拒绝而不是连错服务器。给实例集合加一台机器**不影响**已放置视图的落点（放置行说了算），只影响新视图的均衡。
+  语义不变量：`view list` 跨实例合并；`refs --meta-store … rebuild` **逐实例重算后求和**（跨库 fork 只计入账本所在实例，替它在树所在库写的行被清掉）；服务端 `gc`（`gc.scan`/`gc.apply`）**跨实例并集扫描**，所有实例的账本与树都数完才判孤儿；**fork 可以跨实例，graft 不行**——`view fork --pg-instance` 的整树复制走「源库 RepeatableRead 快照 → 目标库单事务逐行写入」，源与目标各连各库、失败即 `DROP` 回滚，账本持有回基视图所在实例；`graft` 只在一个库内复制名字，跨库 fork 与它的基视图都会被点名拒绝而不是连错服务器。给实例集合加一台机器**不影响**已放置视图的落点（放置行说了算），只影响新视图的均衡。
 
-  边界（刻意如此）：① **一个实例 = 一份独立的「元数据 + 内容」域**——`grovefs_refs.holders` 账本在每个实例里各有一本（SQL 事务不能跨库），但 fork/graft 拒绝跨实例对保证了**账本对它能看到的所有共享都是完备的**（与树写同事务），所以每实例必须配自己的 data-server；② 容量公式：`Σ实例 (max_connections − 运维余量) / (写地板 + 读地板)`（默认档即 `/ 12`）个同时存活视图——**同一集群建第二个库不提升容量**（`max_connections` 是 per cluster process），真实扩容是独立 PG 进程/主机；③ 基视图删文件后引用失效问题不存在（派生/别名/fork 与基同实例放置，跨实例拒绝在先）；④ **高可用按实例各管各的**：流复制 / PITR 逐实例独立配置，GroveFS 不做跨实例故障转移；控制面实例另承载放置表与控制面表，搬动它是手工操作（`pg_dump` 迁表 + 改注册表首行，见 docs/docs.md §24.7）。
+  边界（刻意如此）：① **一个实例 = 一份独立的「元数据 + 内容」域**——`grovefs_refs.holders` 账本在每个实例里各有一本（SQL 事务不能跨库），但每条共享都有唯一的记账家：同库 fork 记同库，跨库 fork 的持有记回基视图所在实例（放置行 `ledger_instance` 指路）；`graft` 拒绝跨实例对，不会留下无账的共享——每本账对它能看到的所有共享都是完备的（与树写同事务），所以每实例必须配自己的 data-server；② 容量公式：`Σ实例 (max_connections − 运维余量) / (写地板 + 读地板)`（默认档即 `/ 12`）个同时存活视图——**同一集群建第二个库不提升容量**（`max_connections` 是 per cluster process），真实扩容是独立 PG 进程/主机；③ 基视图删文件后引用失效问题不存在（派生/别名与基同实例；跨库 fork 的持有记在基视图所在实例，基视图的删除与持有归零仍同库同事务判定）；④ **高可用按实例各管各的**：流复制 / PITR 逐实例独立配置，GroveFS 不做跨实例故障转移；控制面实例另承载放置表与控制面表，搬动它是手工操作（`pg_dump` 迁表 + 改注册表首行，见 docs/docs.md §24.7）。
 
   **切换机制：把已存在的视图搬到另一实例（`view move`）**——放置只在创建时自动选，事后调整用这条命令：
 
@@ -2193,7 +2196,7 @@ $Y meta-server --meta-store postgres://user:pw@10.0.0.9:5432/grovefs --listen 0.
 
   回退路径：`--keep-source` 留下的源 schema 就是回滚点——对同一视图反向 `move` 回原实例即可。反向 move 识别到目标已有同名 schema **且行数匹配**时跳过建树直接切行（幂等复用），所以回滚不复制数据、只动一次放置行。确认稳定后想清理残源：再来一次不带 `--keep-source` 的 move 或直接 `rm`（源 schema 已无放置行指向，不会双活）。
 
-  守卫与边界：视图挂载中拒绝（先卸载；其他机器上挂载的要自己静默）；必须在存储机上跑（带 `--control-server` 拒绝）；SQLite 档拒绝（每视图本来就只有一个家）；alias/derived 拒绝（它们不拥有树）；**fork 可以搬，但基视图不跟随**——搬家后的 fork 与基视图分属两实例，后续 `graft` 这一对会被跨实例拒绝（§6.2 边界①的推论，搬家前想清楚）。
+  守卫与边界：视图挂载中拒绝（先卸载；其他机器上挂载的要自己静默）；必须在存储机上跑（带 `--control-server` 拒绝）；SQLite 档拒绝（每视图本来就只有一个家）；alias/derived 拒绝（它们不拥有树）；**同库 fork 可以搬，但基视图不跟随**——搬家后的 fork 与基视图分属两实例，后续 `graft` 这一对会被跨实例拒绝（§6.2 边界①的推论，搬家前想清楚）；**跨库 fork（`view fork --pg-instance`）本身不可搬**——树与账本分署两实例，树挪走删除路径就咨询不到它的持有，`view move` 会点名它拒绝（要换落点就 `view rm` 后重新 fork），它的基视图也被同一条依赖挡住。
 
   扩容全流程串起来：① 新 PG 实例装好库与账号；② 注册表文件加一行；③ 重启 meta-server（横幅报新实例清单）；④ 此后**新视图**自动向新机器均衡，**旧视图原地不动**（放置行/自愈 pin 说了算）；⑤ 想把热点视图搬过去减负，用上面的 `view move`。给实例集合加机器不影响已放置视图，容量只随新视图增长。
 
@@ -2695,7 +2698,7 @@ RPO 与 fencing 的取舍、fail-safe 写冻结的预期行为见 §5.5;巡检�
 $Y meta-server --meta-store postgres://grove:pw@10.0.0.9:5432/grovefs --listen 0.0.0.0:50110 --token $TOK
 ```
 
-客户端命令一字不变(见 §4.1:客户机不装 PG、不持连接串、不感知后端)。每个 view 的 `grovefs_v_<hex(view)>` schema 必须先用 `view --meta-store … create` 显式建好(挂载只打开已存在的 schema,不会就地创建),无需预迁移脚本;控制面随 `--meta-store` 一起进 PG:key 与审计落 `grovefs_control.api_keys`/`mcp_calls`、视图定义落 `grovefs_control.view_defs`,`grovefs view`/`apikey`/`mcp` 加同一 `--meta-store`(或 env `GROVEFS_META_STORE`)即接同一份记录,本地不落任何控制面文件(`control` 套件逐节实证)。备份/HA 改走 PG 自己的工具链(一次 `pg_dump` 同时覆盖树+锁+控制面;`pg_basebackup`/流复制/PITR),见 §12.3。为什么上/不上 PG 的诚实边界见 §4.1。**巡检 SQL、备份恢复、删视图与 PG 下的能力边界（含实测拒绝原文）见 §15.6–§15.9。**
+客户端命令一字不变(见 §4.1:客户机不装 PG、不持连接串、不感知后端)。每个 view 的 `grovefs_v_<hex(view)>` schema 必须先用 `view --meta-store … create` 显式建好(挂载只打开已存在的 schema,不会就地创建),无需预迁移脚本;控制面随 `--meta-store` 一起进 PG:key 与审计落 `grovefs_control.api_keys`/`mcp_calls`、视图定义落 `grovefs_control.view_defs`,`grovefs view`/`apikey`/`mcp` 加同一 `--meta-store`(或 env `GROVEFS_META_STORE`)即接同一份记录,本地不落任何控制面文件(`control` 套件逐节实证)。备份/HA 改走 PG 自己的工具链(单实例一次 `pg_dump` 同时覆盖树+锁+控制面,多实例逐实例各一份;`pg_basebackup`/流复制/PITR),见 §12.3。为什么上/不上 PG 的诚实边界见 §4.1。**巡检 SQL、备份恢复、删视图与 PG 下的能力边界（含实测拒绝原文）见 §15.6–§15.9。**
 
 ---
 
@@ -2776,7 +2779,7 @@ journalctl -u grove-meta-server -f        # systemd 下实时追日志
 - 主机坏了→备自动提升(见 §12.1 日志);旧主修好后 `start`:发现更高 epoch **自动降级为 standby**,不会复活成双主(配了 `--witness` 时,即使旧主带更高 epoch 重启也会被仲裁挡在 standby,`test_ha.sh` 段 9 证明)。
 - 两半都丢且要重建:从最近一份归档快照恢复 `<meta-dir>/meta/`,epoch 从头开始的前提是**所有 data-server 也同时换新**(否则残留 `.fence_token` 会挡住写——这是 fail-safe 的正确行为,不是损坏)。
 
-**PostgreSQL 后端**:视图树备份完全交给 PG 工具链(`pg_dump`/`pg_basebackup` + WAL 归档/PITR);GroveFS 侧只备 `blocks/` + env 文件——key、审计与视图定义都已在 `grovefs_control` schema 里,一次 `pg_dump` 同时覆盖树+控制面(`control` 套件实证),没有本地要单独冷拷的控制面文件。`--meta-store` 模式下自研快照备份 API 有意返回错误(设计如此)。可直接照抄的 dump/恢复/演练命令（含 DBA 建库与恢复后核对项）见 **§15.7**。
+**PostgreSQL 后端**:视图树备份完全交给 PG 工具链(`pg_dump`/`pg_basebackup` + WAL 归档/PITR);GroveFS 侧只备 `blocks/` + env 文件——key、审计与视图定义都已在 `grovefs_control` schema 里,单实例一次 `pg_dump` 同时覆盖树+控制面,多实例逐实例各一份、跨库 fork 的树随所在分片那份(`control` 套件实证),没有本地要单独冷拷的控制面文件。`--meta-store` 模式下自研快照备份 API 有意返回错误(设计如此)。可直接照抄的 dump/恢复/演练命令（含 DBA 建库与恢复后核对项）见 **§15.7**。
 
 **treedb 后端**(`--meta-store treedb://host:port`):这一档的元数据**分两半，只备一半会丢东西**（两半的落点都是实测出来的，见下文末的端到端板）。**上半在引擎里**:那串 URI 只是一条 TCP 坐标 —— 它同时也是全部身份:treedb 实例在本仓没有 per-instance 用户名/密码可填,为什么如此、边界在哪、将来要加凭据得先动什么,见 `docs/adr/0003-treedb-address-identity.md`;那串坐标也可以写成逗号列表(`treedb://h1:p1,h2:p2`),让新树摊到多台引擎上,落点判据与只读副本的三条硬规矩见 `docs/adr/0004-treedb-load-aware-placement.md`;真正的树长在 `treedb-server` 进程的 `--dir` 目录里(一份快照 + 一条 WAL),而且**「有哪些视图」也在引擎**（`view list` 在 treedb 档下的权威来源就是引擎的 `Op::ListViews`）—— `<meta-dir>/meta/<view>/<view>.db` 在这种部署下**不存在**,照 SQLite 档去冷拷 `<meta-dir>` 会备到一棵空树。**下半在服务端本地的 SQLite 里**:apikey 落 `<meta-dir>/meta/_control/api_keys.db`、web 账户与授权落 `<meta-dir>/meta/_control/web_accounts.db`（各带 `-wal`/`-shm`，与 SQLite 档同一个控制面目录）,别名/fork/lens 定义也在服务端本地控制面,**不随引擎备份走**。所以要备的是**引擎目录（开了归档就连归档目录一起）+ 服务端那个 `<meta-dir>` 两样**;内容字节永远在 data-server 的 `blocks/` 里，与这两半无关。三种形状:
 
@@ -4051,7 +4054,7 @@ $G mount --view lens_docs_only -m /mnt/docs --manager 10.0.0.10:50055 --roster-k
 
 - 派生视图挂载一律**只读**（形状集中治理，写入走基名 `team`）；已挂载的客户端在服务端改规则后 ≤2s 热换形，不用重挂；
 - 别名是 1:1 改名，**全树读写**；别名不可再当别名/fork 的基；
-- fork 是“点即快照”：基视图之后新增的名字不会注入已建的 fork；fork/graft **两档同契约**（SQLite 拷 db、PG 跨 schema `INSERT…SELECT`，`forksrv` 套件两档实证，§15.9）；treedb 档只建 fork（引擎侧 `copy_tree`），`graft` 与 fork 挂载在该档各按本地树拒（§15.9）；内容写 `EROFS` 是**客户端门**，硬边界仍是 token/key。
+- fork 是“点即快照”：基视图之后新增的名字不会注入已建的 fork；fork/graft **两档同契约**（SQLite 拷 db、PG 跨 schema `INSERT…SELECT`；多实例 PG 档 `view fork --pg-instance S` 改走源库快照 → 目标库逐行写入，持有记回基视图所在实例，`graft` 仍限同库；`forksrv` 套件两档实证，§15.9）；treedb 档只建 fork（引擎侧 `copy_tree`），`graft` 与 fork 挂载在该档各按本地树拒（§15.9）；内容写 `EROFS` 是**客户端门**，硬边界仍是 token/key。
 
 ### 15.14 场景：智能体（MCP）接入
 
@@ -4172,7 +4175,7 @@ grovefs du   --view share --meta-store postgres://grove:pw@192.168.1.20:5432/gro
 grovefs refs --meta-store postgres://grove:pw@192.168.1.20:5432/grovefs rebuild
 # 回收孤儿对象：PG 无就地形态，走远程 gc（经 --control-server 治理口 + admin key，§15.9）
 grovefs gc --control-server 192.168.1.10:50112 --api-key <id:secret> --data-servers 192.168.1.10:50100 --older-than 24h --apply
-# 备份：pg_dump（一次覆盖树+锁+控制面）+ rsync -a -H blocks/；HA/PITR 交给 PG 流复制/pg_basebackup
+# 备份：pg_dump（单实例一次覆盖树+锁+控制面;多实例逐实例各一份）+ rsync -a -H blocks/；HA/PITR 交给 PG 流复制/pg_basebackup
 ```
 
 **验收**：`psql -c '\dn grovefs_v_*'` 出现 share 的 hex schema + 客户端挂载命令未变 + 卸载静默后 `pg_stat_activity` 连接自行回落（`--engine-idle-secs` 驱逐，§15.6）。

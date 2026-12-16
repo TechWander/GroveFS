@@ -4265,7 +4265,18 @@ fn control_dispatch(
                         crate::meta::ForkStats { nodes: 0, blobs: 0 }
                     }
                 }
-                _ => rt.control.create_fork_tree(&base, &name, seed)?,
+                // `instance` (`view fork --pg-instance`): the registry name of
+                // the instance the fork's TREE is placed on; absent keeps the
+                // fork next to its base. `pg_instance` is accepted as the same
+                // alias `view create` takes.
+                _ => rt.control.create_fork_tree(
+                    &base,
+                    &name,
+                    seed,
+                    a.get("instance")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| a.get("pg_instance").and_then(|v| v.as_str())),
+                )?,
             };
             if with_def {
                 // Tree first, definition second, and the tree goes back if the
@@ -6898,6 +6909,9 @@ fn view_provider(rt: &MetaRuntime, view: &str) -> io::Result<Arc<dyn MetaProvide
             // fork by its BASE (`def_routing_base`), because the fork's content
             // refs resolve through the base's store and a fork served away from
             // its base would be a tree whose bytes live on another instance.
+            // (That is the meta-server ring's table. A PostgreSQL fork's TREE
+            // may sit on another instance — `view fork --pg-instance` — while
+            // its ledger holds stay booked with the base.)
             if !physical_tree_exists(rt, view).map_err(io::Error::other)? {
                 return Err(io::Error::other(format!(
                     "fork view '{view}' has no tree in {} — removed out-of-band?",

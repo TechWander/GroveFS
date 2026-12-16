@@ -122,6 +122,9 @@ export const ZH: Readonly<Record<string, string>> = {
   'new view name': '新视图名',
   'copy the current tree (unchecked: an empty fork to graft into)':
     '复制当前树（不勾选：留一个空 fork 用于接枝）',
+  'with the base view': '跟随基视图',
+  'the fork’s tree is created on this instance; holds stay booked with the base view':
+    'fork 的树建在所选实例上；持有仍记在基视图所在实例的账本',
   'Create fork': '创建 fork',
   'forked ${a} → ${b} (${n} nodes, ${m} blobs)': '已 fork ${a} → ${b}（${n} 个节点、${m} 个 blob）',
 

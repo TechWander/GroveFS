@@ -1317,6 +1317,7 @@ mod tests {
             _base: &str,
             _name: &str,
             _seed: bool,
+            _instance: Option<&str>,
         ) -> Result<crate::meta::ForkStats, String> {
             unreachable!("resolution never writes")
         }

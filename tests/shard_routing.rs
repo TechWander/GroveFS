@@ -2286,7 +2286,10 @@ fn an_instance_can_be_taken_down_and_its_ports_go_with_it() {
         return;
     };
     let _turn = take_turn(&pg);
-    let tag = format!("s{}k", std::process::id());
+    // A tag of its own: this case writes the same view names the api-key case
+    // below does, and neither cleans the placement row up, so a shared tag
+    // would make whichever runs second collide with the first one's row.
+    let tag = format!("s{}t", std::process::id());
     let n_a = format!("{tag}m1");
     let n_b = format!("{tag}m2");
     let scratch = tempfile::Builder::new()

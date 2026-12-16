@@ -51,6 +51,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
+use std::str::FromStr;
 
 /// Default lease for a lock row (seconds), matching [`crate::meta::LockLease`].
 fn lease_secs() -> i64 {
@@ -95,6 +96,16 @@ fn schema_for(view: &str) -> Option<String> {
 //   main  = postgres://grove:pw@10.0.0.1:5433/grovefs
 //   team1 = postgres://grove:pw@10.0.0.2:5433/grovefs
 //
+// or, one instance per line with the connection split into fields (no URI to
+// spell, no password to percent-encode — same first-entry rule):
+//
+//   # name | host[:port] | user | password | database
+//   main  | 10.0.0.1:5433 | grove | pw | grovefs
+//   team1 | 10.0.0.2      | grove | pw | grovefs
+//
+// The two spellings can be mixed in one file; a line holding a `|` is read as
+// the field form.
+//
 // Why placement on top of the hash: [`route_store`] maps a view by a pure
 // function of its name, which is collision-free but FIXED — adding an instance
 // re-maps every view, a data move rather than a flag flip. With placement,
@@ -116,6 +127,13 @@ fn schema_for(view: &str) -> Option<String> {
 // instance's ledger is complete for every share it can ever see, transactional
 // with its own tree writes; `gc` union-scans ALL instances before calling any
 // byte an orphan.
+//
+// The one share that DOES cross instances is a fork whose tree was placed on
+// another instance than its base (`view fork --pg-instance NAME`): its tree
+// lives on the shard, its holds are booked in the BASE's instance ledger — the
+// one the base's deletes consult — and the placement row records that with
+// `ledger_instance` (see [`ledger_home`]). The shard keeps no ledger of its own
+// for that fork.
 
 /// One named PostgreSQL database a store spec can route view trees to.
 #[derive(Clone, Debug, PartialEq)]
@@ -168,10 +186,100 @@ fn valid_instance_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// A registry line in field form: `name | host[:port] | user | password |
+/// database`. The password is percent-encoded into the URI, so any character
+/// except `|` (the field separator) and the surrounding whitespace is allowed.
+fn registry_fields(line: &str) -> Result<PgInstance, String> {
+    let f: Vec<&str> = line.split('|').map(str::trim).collect();
+    if f.len() != 5 {
+        return Err(format!(
+            "expected 5 `|`-separated fields `name | host[:port] | user | password | database`, found {} — a value that contains `|` cannot be written in field form; use `name = postgres://…` for that instance",
+            f.len()
+        ));
+    }
+    let [name, address, user, password, database] = [f[0], f[1], f[2], f[3], f[4]];
+    if !valid_instance_name(name) {
+        return Err(format!(
+            "instance name '{name}' must be 1-24 chars of [A-Za-z0-9_-]"
+        ));
+    }
+    if address.is_empty() {
+        return Err(format!(
+            "instance '{name}': the connection address is empty (expected host[:port])"
+        ));
+    }
+    if address.contains("://")
+        || address.contains(['/', '@', '?', '#'])
+        || address.chars().any(char::is_whitespace)
+    {
+        return Err(format!(
+            "instance '{name}': address '{address}' is not a bare host[:port]"
+        ));
+    }
+    // The port is what follows the LAST colon, unless that colon belongs to a
+    // bare IPv6 literal (`::1`, `[::1]`) — only `[h]:port` carries one there.
+    let (host, port) = match address.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') || h.ends_with(']') => (h, Some(p)),
+        _ => (address, None),
+    };
+    // A bare IPv6 literal needs its brackets back in the URI's authority.
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let port = match port {
+        // Written out rather than left to the driver's default, so the URI
+        // `store.info` shows is the complete address.
+        None => ":5432".to_string(),
+        Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+            match p.parse::<u16>() {
+                Ok(n) if n > 0 => format!(":{n}"),
+                _ => {
+                    return Err(format!(
+                        "instance '{name}': port '{p}' is not a TCP port number"
+                    ))
+                }
+            }
+        }
+        Some(p) => {
+            return Err(format!(
+                "instance '{name}': port '{p}' is not a TCP port number"
+            ))
+        }
+    };
+    if user.is_empty() || user.contains(['@', '/', ':']) {
+        return Err(format!(
+            "instance '{name}': user '{user}' must be a role name (no '@', '/', ':')"
+        ));
+    }
+    if database.is_empty() || database.contains(['/', '?', '#']) {
+        return Err(format!(
+            "instance '{name}': database '{database}' must be a database name"
+        ));
+    }
+    // RFC 3986 unreserved characters travel as-is; everything else in the
+    // password is percent-encoded so `@`, `/`, `:` or `%` cannot reshape the
+    // URI's authority or path.
+    let mut pw = String::with_capacity(password.len());
+    for b in password.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            pw.push(b as char);
+        } else {
+            pw.push_str(&format!("%{b:02X}"));
+        }
+    }
+    Ok(PgInstance {
+        name: name.to_string(),
+        uri: format!("postgres://{user}:{pw}@{host}{port}/{database}"),
+    })
+}
+
 /// Parse a store spec into its instance book.
 ///
-/// `file:` specs read the registry (one `name = postgres://…` per line, `#`
-/// comments, blank lines skipped; the FIRST entry carries the control plane).
+/// `file:` specs read the registry (one `name = postgres://…` or
+/// `name | host | user | password | db` per line, `#` comments, blank lines
+/// skipped; the FIRST entry carries the control plane).
 /// A bare or comma list auto-names the databases `pg1..pgN` positionally —
 /// those names are stable only while the list order is, which is why an
 /// operator who intends to GROW the set should switch to a registry file:
@@ -200,33 +308,39 @@ pub fn expand_store_spec(spec: &str) -> Result<PgBook, String> {
                 continue;
             }
             let bad = |msg: String| format!("{path}:{}: {msg}", ln + 1);
-            let Some((name, uri)) = line.split_once('=') else {
-                return Err(bad(
-                    "expected `name = postgres://…` — instance lines are named, the placement table references the name".into(),
-                ));
+            // A line with a `|` is the field form; anything else is `name = uri`.
+            let parsed = if line.contains('|') {
+                registry_fields(line)
+            } else {
+                line.split_once('=').ok_or_else(|| {
+                    "expected `name = postgres://…` or `name | host[:port] | user | password | database` — instance lines are named, the placement table references the name".to_string()
+                }).and_then(|(name, uri)| {
+                    let (name, uri) = (name.trim(), uri.trim());
+                    if !valid_instance_name(name) {
+                        return Err(format!(
+                            "instance name '{name}' must be 1-24 chars of [A-Za-z0-9_-]"
+                        ));
+                    }
+                    if !uri.starts_with("postgres://") && !uri.starts_with("postgresql://") {
+                        return Err(format!(
+                            "instance '{name}': `{uri}` is not a postgres:// URI"
+                        ));
+                    }
+                    Ok(PgInstance {
+                        name: name.to_string(),
+                        uri: uri.to_string(),
+                    })
+                })
             };
-            let (name, uri) = (name.trim(), uri.trim());
-            if !valid_instance_name(name) {
-                return Err(bad(format!(
-                    "instance name '{name}' must be 1-24 chars of [A-Za-z0-9_-]"
-                )));
+            let inst = parsed.map_err(bad)?;
+            if instances.iter().any(|i| i.name == inst.name) {
+                return Err(format!("{path}:{}: duplicate instance name '{}'", ln + 1, inst.name));
             }
-            if !uri.starts_with("postgres://") && !uri.starts_with("postgresql://") {
-                return Err(bad(format!(
-                    "instance '{name}': `{uri}` is not a postgres:// URI"
-                )));
-            }
-            if instances.iter().any(|i| i.name == name) {
-                return Err(bad(format!("duplicate instance name '{name}'")));
-            }
-            instances.push(PgInstance {
-                name: name.to_string(),
-                uri: uri.to_string(),
-            });
+            instances.push(inst);
         }
         if instances.is_empty() {
             return Err(format!(
-                "{path}: no instance lines — one `name = postgres://…` per line, the FIRST entry carries the control plane"
+                "{path}: no instance lines — one `name = postgres://…` or `name | host[:port] | user | password | database` per line, the FIRST entry carries the control plane"
             ));
         }
         return Ok(PgBook {
@@ -356,7 +470,7 @@ pub fn resolve_view_home(spec: &str, view: &str) -> Result<(String, String), Str
             // instance the hash picked, so unless that is the control instance
             // the probe finds nothing and the hash below keeps deciding.
             let ctl = book.control();
-            write_placement(&book, view, &ctl.name, false)?;
+            write_placement(&book, view, &ctl.name, None, false)?;
             Ok((ctl.name.clone(), ctl.uri.clone()))
         }
         None => {
@@ -390,17 +504,25 @@ const PLACEMENT_DDL: &str = "CREATE TABLE IF NOT EXISTS grovefs_control.view_pla
     updated_at TEXT NOT NULL
 )";
 
-/// Read the placement row for `view` and whether its schema exists on the
-/// control instance (the bootstrap probe behind the single-instance → registry
-/// migration, see [`resolve_view_home`]). Ensures the table first — engine
-/// opens must not depend on which store initialized the control schema first.
-fn lookup_placement(book: &PgBook, view: &str) -> Result<(Option<String>, bool), String> {
+/// The ledger home of a fork placed on ANOTHER instance than its base (see
+/// [`PgEngine::fork_tree`]): the instance whose `grovefs_refs.holders` books the
+/// fork's holds, which is where the base's deletes look before freeing a
+/// byte. NULL for every tree whose holds are booked where it lives.
+const PLACEMENT_LEDGER_DDL: &str =
+    "ALTER TABLE grovefs_control.view_placement ADD COLUMN IF NOT EXISTS ledger_instance TEXT";
+
+/// One unit of work on the placement table: connect to the control instance,
+/// take the control DDL advisory lock, make sure the table — with its
+/// `ledger_instance` column, added after the table first shipped — exists, run
+/// `body`, and COMMIT. A body that returns `Err` (or panics) drops the
+/// transaction, i.e. rolls back whatever it wrote.
+fn placement_table<T>(
+    book: &PgBook,
+    body: impl FnOnce(&mut postgres::Transaction<'_>) -> Result<T, String>,
+) -> Result<T, String> {
     let ctl = book.control();
     let mut c = Client::connect(&ctl.uri, NoTls).map_err(|e| {
-        format!(
-            "cannot reach the control instance {} for view placement ({e}) — view '{view}' routing is undecided, refusing to guess",
-            ctl.name
-        )
+        format!("cannot reach the control instance {} ({e})", ctl.name)
     })?;
     let mut tx = c
         .transaction()
@@ -410,64 +532,166 @@ fn lookup_placement(book: &PgBook, view: &str) -> Result<(Option<String>, bool),
         &[&crate::control::DDL_LOCK_CLASS],
     )
     .map_err(|e| format!("postgres advisory lock: {e}"))?;
+    // A fresh database has neither the schema nor the table: `init` creates
+    // them, but a direct first write (a placement from `view create`/`fork`,
+    // or this crate's own integration tests) may arrive before any init. The
+    // contract here is "the table is there when the body runs", so the schema
+    // is part of it — IF NOT EXISTS keeps it a no-op on every later call.
+    tx.execute("CREATE SCHEMA IF NOT EXISTS grovefs_control", &[])
+        .map_err(|e| format!("postgres ensure grovefs_control: {e}"))?;
     tx.execute(PLACEMENT_DDL, &[])
         .map_err(|e| format!("postgres ensure {PG_PLACEMENT_TABLE}: {e}"))?;
-    let rows = tx
-        .query(
-            &format!("SELECT instance FROM {PG_PLACEMENT_TABLE} WHERE view = $1"),
-            &[&view],
-        )
-        .map_err(|e| format!("postgres read {PG_PLACEMENT_TABLE}: {e}"))?;
-    // Same transaction, same lock: the schema probe rides along for free.
-    let on_control = !tx
-        .query(
-            "SELECT 1 FROM information_schema.schemata WHERE schema_name = $1",
-            &[&schema_for(view).unwrap_or_default()],
-        )
-        .map_err(|e| format!("postgres probe schema: {e}"))?
-        .is_empty();
+    tx.execute(PLACEMENT_LEDGER_DDL, &[])
+        .map_err(|e| format!("postgres extend {PG_PLACEMENT_TABLE} (ledger_instance): {e}"))?;
+    let out = body(&mut tx)?;
     tx.commit()
-        .map_err(|e| format!("postgres commit (placement read): {e}"))?;
-    Ok((
-        rows.into_iter().next().map(|r| r.get::<_, String>(0)),
-        on_control,
-    ))
+        .map_err(|e| format!("postgres commit ({PG_PLACEMENT_TABLE}): {e}"))?;
+    Ok(out)
 }
 
-/// Record (or update) `view`'s home instance. `upsert` moves an existing
-/// placement; the default `DO NOTHING` keeps an old row so re-creating a
-/// view never silently moves its home away from a schema that already lives
-/// there (an explicit `--pg-instance` is the documented way to move one).
-fn write_placement(book: &PgBook, view: &str, instance: &str, upsert: bool) -> Result<(), String> {
-    let ctl = book.control();
-    let mut c = Client::connect(&ctl.uri, NoTls)
-        .map_err(|e| format!("postgres connect {}: {e}", ctl.name))?;
-    let mut tx = c
-        .transaction()
-        .map_err(|e| format!("postgres begin: {e}"))?;
-    tx.execute(
-        "SELECT pg_advisory_xact_lock($1)",
-        &[&crate::control::DDL_LOCK_CLASS],
-    )
-    .map_err(|e| format!("postgres advisory lock: {e}"))?;
-    tx.execute(PLACEMENT_DDL, &[])
-        .map_err(|e| format!("postgres ensure {PG_PLACEMENT_TABLE}: {e}"))?;
-    let now = chrono::Local::now().to_rfc3339();
-    let conflict = if upsert {
-        "DO UPDATE SET instance = EXCLUDED.instance, updated_at = EXCLUDED.updated_at"
-    } else {
-        "DO NOTHING"
+/// Where `view`'s ledger holds are booked when that is NOT the instance holding
+/// its tree: `(ledger instance name, connection URI)`. `None` for a
+/// single-instance store, for a tree that books where it lives, and for a view
+/// with no placement row. An unreachable control plane FAILS the lookup: a
+/// fork that guessed its ledger could free bytes another tree still names.
+pub fn ledger_home(spec: &str, view: &str) -> Result<Option<(String, String)>, String> {
+    let book = expand_store_spec(spec)?;
+    if book.instances.len() <= 1 {
+        return Ok(None);
+    }
+    let ledger: Option<String> = placement_table(&book, |tx| {
+        Ok(tx
+            .query(
+                &format!("SELECT ledger_instance FROM {PG_PLACEMENT_TABLE} WHERE view = $1"),
+                &[&view],
+            )
+            .map_err(|e| format!("postgres read {PG_PLACEMENT_TABLE}: {e}"))?
+            .into_iter()
+            .next()
+            .and_then(|r| r.get(0)))
+    })?;
+    let Some(name) = ledger else {
+        return Ok(None);
     };
-    tx.execute(
-        &format!(
-            "INSERT INTO {PG_PLACEMENT_TABLE} (view, instance, updated_at) VALUES ($1, $2, $3)
-             ON CONFLICT (view) {conflict}"
-        ),
-        &[&view, &instance, &now],
-    )
-    .map_err(|e| format!("postgres write {PG_PLACEMENT_TABLE}: {e}"))?;
-    tx.commit()
-        .map_err(|e| format!("postgres commit (placement): {e}"))
+    let inst = book.by_name(&name).ok_or_else(|| {
+        format!(
+            "view '{view}' books its ledger holds on instance '{name}', which the store spec {} does not define (instances: {}) — fix the registry file",
+            book.origin,
+            book.names()
+        )
+    })?;
+    Ok(Some((inst.name.clone(), inst.uri.clone())))
+}
+
+/// The forks of physical view `base` whose trees live on ANOTHER instance:
+/// their holds are booked in `base`'s own instance ledger, so anything that
+/// moves `base` off that instance would leave them unbooked where its deletes
+/// look. Empty for a single-instance store and for a base with no such fork.
+pub fn off_instance_forks(spec: &str, base: &str) -> Result<Vec<String>, String> {
+    let book = expand_store_spec(spec)?;
+    if book.instances.len() <= 1 {
+        return Ok(Vec::new());
+    }
+    let (home, _) = resolve_view_home(spec, base)?;
+    placement_table(&book, |tx| {
+        let rows = tx
+            .query(
+                &format!("SELECT view FROM {PG_PLACEMENT_TABLE} WHERE ledger_instance = $1"),
+                &[&home],
+            )
+            .map_err(|e| format!("postgres read {PG_PLACEMENT_TABLE}: {e}"))?;
+        let mut out = Vec::new();
+        for r in &rows {
+            let fork: String = r.get(0);
+            // The definition names the base; a row alone cannot (several bases
+            // may share one instance).
+            let defs = tx.query(
+                "SELECT definition FROM grovefs_control.view_defs WHERE name = $1",
+                &[&fork],
+            );
+            let text = match defs {
+                Ok(d) => d.first().map(|d| d.get::<_, String>(0)),
+                Err(e) if is_undefined_table(&e) => None,
+                Err(e) => return Err(format!("postgres read grovefs_control.view_defs: {e}")),
+            };
+            match text {
+                Some(t) if t.trim() == format!("fork {base}") => out.push(fork),
+                // A row that names this instance as the ledger home was written
+                // for a fork of SOME base on it; without its definition the base
+                // is unknown, so refuse rather than risk the base it belongs to.
+                None => out.push(fork),
+                Some(_) => {}
+            }
+        }
+        Ok(out)
+    })
+}
+
+/// Read the placement row for `view` and whether its schema exists on the
+/// control instance (the bootstrap probe behind the single-instance → registry
+/// migration, see [`resolve_view_home`]). Ensures the table first — engine
+/// opens must not depend on which store initialized the control schema first.
+fn lookup_placement(book: &PgBook, view: &str) -> Result<(Option<String>, bool), String> {
+    placement_table(book, |tx| {
+        let rows = tx
+            .query(
+                &format!("SELECT instance FROM {PG_PLACEMENT_TABLE} WHERE view = $1"),
+                &[&view],
+            )
+            .map_err(|e| format!("postgres read {PG_PLACEMENT_TABLE}: {e}"))?;
+        // Same transaction, same lock: the schema probe rides along for free.
+        let on_control = !tx
+            .query(
+                "SELECT 1 FROM information_schema.schemata WHERE schema_name = $1",
+                &[&schema_for(view).unwrap_or_default()],
+            )
+            .map_err(|e| format!("postgres probe schema: {e}"))?
+            .is_empty();
+        Ok((
+            rows.into_iter().next().map(|r| r.get::<_, String>(0)),
+            on_control,
+        ))
+    })
+    .map_err(|e| {
+        if e.starts_with("cannot reach the control instance") {
+            format!("{e} for view placement (view '{view}' routing is undecided, refusing to guess)")
+        } else {
+            e
+        }
+    })
+}
+
+/// Record (or update) `view`'s home instance, and — for a fork placed off its
+/// base's instance — the instance whose ledger books its holds (`ledger`, see
+/// [`ledger_home`]). `upsert` moves an existing placement; the default
+/// `DO NOTHING` keeps an old row so re-creating a view never silently moves
+/// its home away from a schema that already lives there (an explicit
+/// `--pg-instance` is the documented way to move one).
+fn write_placement(
+    book: &PgBook,
+    view: &str,
+    instance: &str,
+    ledger: Option<&str>,
+    upsert: bool,
+) -> Result<(), String> {
+    placement_table(book, |tx| {
+        let now = chrono::Local::now().to_rfc3339();
+        let conflict = if upsert {
+            "DO UPDATE SET instance = EXCLUDED.instance, ledger_instance = EXCLUDED.ledger_instance, updated_at = EXCLUDED.updated_at"
+        } else {
+            "DO NOTHING"
+        };
+        let params: [&(dyn ToSql + Sync); 4] = [&view, &instance, &ledger, &now];
+        tx.execute(
+            &format!(
+                "INSERT INTO {PG_PLACEMENT_TABLE} (view, instance, ledger_instance, updated_at) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (view) {conflict}"
+            ),
+            &params,
+        )
+        .map_err(|e| format!("postgres write {PG_PLACEMENT_TABLE}: {e}"))?;
+        Ok(())
+    })
 }
 
 /// Choose and RECORD the home instance for a view being created. `request`
@@ -499,7 +723,7 @@ pub fn place_new_view(
         })?;
         // The operator NAMED the instance, so this wins over any stale row:
         // re-creating a view with an explicit home is the documented move.
-        write_placement(&book, view, &i.name, true)?;
+        write_placement(&book, view, &i.name, None, true)?;
         return Ok((i.name.clone(), i.uri.clone()));
     }
     let counts = placement_counts(&book)?;
@@ -510,7 +734,7 @@ pub fn place_new_view(
         .min_by_key(|(idx, i)| (counts.get(&i.name).copied().unwrap_or(0), *idx))
         .expect("book is non-empty")
         .1;
-    write_placement(&book, view, &pick.name, false)?;
+    write_placement(&book, view, &pick.name, None, false)?;
     Ok((pick.name.clone(), pick.uri.clone()))
 }
 
@@ -656,12 +880,13 @@ fn forget_view_placement(spec: &str, view: &str) {
     }
 }
 
-/// Record a home for a tree a fork/import is ABOUT to create, without the
-/// least-loaded choice — the home is dictated by the tree it copies from
-/// (fork) or by the caller. `DO NOTHING` keeps a stale row: re-creating a
-/// name onto a different home would orphan a schema that already lives on
-/// the old one.
-fn place_with_home(spec: &str, view: &str, home: &str) -> Result<(), String> {
+/// Record a home for a tree a fork is ABOUT to create, without the
+/// least-loaded choice — the home is dictated by the tree it copies from, or
+/// by the operator (`view fork --pg-instance`, which wins over a stale row
+/// exactly like an explicit `view create --pg-instance`). Without `upsert`
+/// `DO NOTHING` keeps a stale row: re-creating a name onto a different home
+/// would orphan a schema that already lives on the old one.
+fn place_with_home(spec: &str, view: &str, home: &str, upsert: bool) -> Result<(), String> {
     let book = expand_store_spec(spec)?;
     if book.instances.len() <= 1 {
         return Ok(());
@@ -673,7 +898,7 @@ fn place_with_home(spec: &str, view: &str, home: &str) -> Result<(), String> {
             book.names()
         ));
     }
-    write_placement(&book, view, home, false)
+    write_placement(&book, view, home, None, upsert)
 }
 
 /// One registry instance as the overview page shows it: its name, how many
@@ -922,6 +1147,15 @@ const STMT_CACHE_CAP: usize = 16;
 /// cap is double; overflowing it only means the extra text keeps being parsed
 /// per op, never an error.
 const WRITE_STMT_CACHE_CAP: usize = 32;
+
+/// How many IDLE sessions a view keeps to its ledger instance when that ledger
+/// is another database (`PgEngine::ledger_uri`). Bookings run on the write
+/// path — one per blob a fork names — and a fresh `Client::connect` per key
+/// paid a TCP+auth round trip inside every such write. The cap bounds only the
+/// idle set: a burst above it opens and closes what it needs, the same
+/// trade-off the read/write pools make. Not a process knob: the pool is an
+/// implementation detail of the cross-instance fork, not a tuning surface.
+const LEDGER_POOL_MAX: usize = 4;
 
 /// A pooled read connection plus the statements it has already parsed.
 ///
@@ -1172,6 +1406,17 @@ pub struct PgEngine {
     /// server-side close / network blip; without this the view becomes
     /// permanently unusable until the meta-server process restarts.
     conn_uri: String,
+    /// The instance whose ledger books this view's holds when it is NOT the
+    /// one holding the tree: a fork placed on a shard books with its BASE
+    /// (see [`ledger_home`]), so the base's deletes see the fork's names before
+    /// freeing a byte. `None` — the default — books in this connection's own
+    /// database, inside the same transaction as the tree write.
+    ledger_uri: Option<String>,
+    /// Idle sessions to `ledger_uri`'s database, handed out by
+    /// [`Self::ledger_conn`]. Empty for a view that books in its own
+    /// transaction, which is every view but a fork placed off its base's
+    /// instance.
+    ledger_pool: parking_lot::Mutex<Vec<Client>>,
     /// Pool of writer connections, each carrying
     /// `default_transaction_isolation = 'serializable'` at the session level and
     /// its own prepared-statement cache. A [`Self::checkout_writer`] hands one
@@ -1738,10 +1983,16 @@ impl PgEngine {
     /// effect on the PG path (GroveFS-native HA is disabled on PG, so a
     /// "standby reads only" mode is meaningless here).
     pub fn open(conn_uri: &str, view: &str, _readonly: bool) -> std::io::Result<Self> {
+        let store_spec = conn_uri;
         // A sharded spec routes this view's tree to ONE instance — by its
         // recorded placement, or by the name hash for views that predate the
         // table (see [`resolve_view_uri`]).
         let conn_uri = resolve_view_uri(conn_uri, view).map_err(std::io::Error::other)?;
+        // Asked of the ORIGINAL spec (a resolved URI names one instance and
+        // so books its own ledger): is this a fork whose holds belong to the
+        // base's instance instead?
+        let ledger_uri = ledger_home(store_spec, view).map_err(std::io::Error::other)?
+            .map(|(_, uri)| uri);
         let schema = schema_for(view).ok_or_else(|| {
             std::io::Error::other(format!(
                 "view name '{view}' incompatible with PG schema naming (empty, or longer than 25 bytes)"
@@ -1772,6 +2023,8 @@ impl PgEngine {
             view: view.to_string(),
             schema,
             conn_uri,
+            ledger_uri,
+            ledger_pool: parking_lot::Mutex::new(Vec::new()),
             write_pool: parking_lot::Mutex::new(boot.into_iter().collect()),
             read_pool: parking_lot::Mutex::new(Vec::new()),
             cursors: parking_lot::Mutex::new(HashMap::new()),
@@ -2592,7 +2845,7 @@ impl PgEngine {
             )?;
             if first_name {
                 if let Some(dr) = data_ref {
-                    ledger_add_tx(tx, dr)?;
+                    self.book_hold(tx, dr)?;
                 }
             }
             // Return the row as just written. Every scalar column is known from
@@ -2765,7 +3018,7 @@ impl PgEngine {
                 ],
             )?;
             if first_name {
-                ledger_add_tx(tx, data_ref.as_deref().unwrap())?;
+                self.book_hold(tx, data_ref.as_deref().unwrap())?;
             }
             Ok(src_ino)
         })
@@ -2820,13 +3073,13 @@ impl PgEngine {
             // [`crate::meta::MetaEngine::rename`].
             if let Some((tid, _, _, tino)) = &tgt {
                 if *tid == src_id || (tino.is_some() && *tino == src_ino) {
-                    return Ok(None);
+                    return Ok(Released::Held);
                 }
             }
             if tgt.is_some() && noreplace {
                 return Err(WriteErr::Hard(MetaError::Exists));
             }
-            let mut gc: Option<String> = None;
+            let mut gc = Released::Held;
             if let Some((tid, is_dir, tgt_ref, _)) = tgt {
                 let src_is_dir: i64 = tx
                     .query(
@@ -2861,7 +3114,7 @@ impl PgEngine {
                     // Blob is freeable only once this view holds no other name
                     // AND the cross-view ledger confirms no other view does.
                     if view_name_count(tx, &node, &dr)? == 0 {
-                        gc = ledger_remove_tx(tx, &dr)?;
+                        gc = self.release_hold(tx, &dr)?;
                     }
                 }
             }
@@ -2871,6 +3124,7 @@ impl PgEngine {
             )?;
             Ok(gc)
         })
+        .map(|r| self.settle_release(r))
     }
 
     pub fn unlink(&self, parent: i64, name: &str) -> Result<Option<String>, MetaError> {
@@ -2916,15 +3170,135 @@ impl PgEngine {
                     // Last name in this view AND no other view (ledger) still
                     // references it -> freeable; otherwise kept.
                     if view_name_count(tx, &node, dr)? == 0 {
-                        ledger_remove_tx(tx, dr)?
+                        self.release_hold(tx, dr)?
                     } else {
-                        None
+                        Released::Held
                     }
                 }
-                None => None,
+                None => Released::Held,
             };
             Ok(gc)
         })
+        .map(|r| self.settle_release(r))
+    }
+
+    /// Borrow a session to the LEDGER instance (see [`Self::ledger_uri`]):
+    /// an idle pooled one the server has not closed, else a fresh connect.
+    /// Only the cross-instance fork path calls this; a view that books inside
+    /// its own transaction never opens one.
+    fn ledger_conn(&self, uri: &str, what: &str) -> Result<Client, String> {
+        loop {
+            let pooled = self.ledger_pool.lock().pop();
+            match pooled {
+                Some(c) if c.is_closed() => continue, // discard stale, try next
+                Some(c) => return Ok(c),
+                None => break,
+            }
+        }
+        ledger_session(uri).map_err(|e| {
+            format!(
+                "cannot reach the ledger instance {} {what} ({e})",
+                redact_uri(uri)
+            )
+        })
+    }
+
+    /// Give a ledger session back: dropped when the server closed it, kept
+    /// while the idle set is under its cap.
+    fn requeue_ledger(&self, c: Client) {
+        if c.is_closed() {
+            return;
+        }
+        let mut p = self.ledger_pool.lock();
+        if p.len() < LEDGER_POOL_MAX {
+            p.push(c);
+        }
+    }
+
+    /// Book this view's 0->1 hold on `dr` inside the caller's transaction.
+    ///
+    /// With the ledger on another instance the hold is taken THERE, on a
+    /// pooled session, before this transaction goes on: a failure aborts the
+    /// write (nothing named, nothing booked). An SSI retry of the body can then
+    /// only repeat a booking that already landed — an over-count, which
+    /// `refs rebuild` trims and which never frees a byte early.
+    fn book_hold<T: TxSql>(&self, tx: &mut T, dr: &str) -> Result<(), WriteErr> {
+        match &self.ledger_uri {
+            None => ledger_add_tx(tx, dr),
+            Some(uri) => {
+                let mut c = self
+                    .ledger_conn(uri, "to book a hold")
+                    .map_err(|e| WriteErr::Hard(MetaError::Db(e)))?;
+                let booked = remote_ledger_add_on(&mut c, dr);
+                // A pooled session the server closed between checkout and
+                // COMMIT is the one failure pooling itself adds; retry once
+                // on a fresh session. If the first attempt had in fact
+                // committed, the retry books the hold twice — an over-count
+                // `refs rebuild` trims, never a byte freed early.
+                let retry = booked.is_err() && c.is_closed();
+                self.requeue_ledger(c);
+                if !retry {
+                    return booked.map_err(|e| WriteErr::Hard(MetaError::Db(e)));
+                }
+                let mut c = self
+                    .ledger_conn(uri, "to book a hold")
+                    .map_err(|e| WriteErr::Hard(MetaError::Db(e)))?;
+                let r = remote_ledger_add_on(&mut c, dr);
+                self.requeue_ledger(c);
+                r.map_err(|e| WriteErr::Hard(MetaError::Db(e)))
+            }
+        }
+    }
+
+    /// Drop this view's hold on `dr` once its last name in the view is gone
+    /// (inside the caller's transaction). Same database: the ledger row is
+    /// updated right here and the verdict is final. Another database: the
+    /// transaction only RECORDS the release, and [`Self::settle_release`]
+    /// performs it once the tree write has committed.
+    fn release_hold<T: TxSql>(&self, tx: &mut T, dr: &str) -> Result<Released, WriteErr> {
+        match &self.ledger_uri {
+            None => Ok(ledger_remove_tx(tx, dr)?.map_or(Released::Held, Released::Free)),
+            Some(_) => Ok(Released::Remote(dr.to_string())),
+        }
+    }
+
+    /// Turn a committed transaction's release verdict into the caller's
+    /// "may free" key. A ledger instance that cannot be reached leaves the
+    /// hold booked: the bytes stay alive for nobody until `refs rebuild`,
+    /// which is the safe side of a failed release. NO retry on a lost reply:
+    /// if the release committed but its answer did not arrive, a second
+    /// attempt could decrement another holder's count and free a byte that
+    /// tree still names — the one direction that must never happen.
+    fn settle_release(&self, released: Released) -> Option<String> {
+        match (released, &self.ledger_uri) {
+            (Released::Free(dr), _) => Some(dr),
+            (Released::Remote(dr), Some(uri)) => {
+                let mut c = match self.ledger_conn(uri, "to release a hold") {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!(
+                            "pg view '{}': its last name for one object is gone but the hold could not be released ({e}) — the object stays booked until `refs rebuild`",
+                            self.view
+                        );
+                        return None;
+                    }
+                };
+                let r = remote_ledger_release_on(&mut c, std::slice::from_ref(&dr));
+                self.requeue_ledger(c);
+                match r {
+                    Ok(freed) if freed > 0 => Some(dr),
+                    Ok(_) => None,
+                    Err(e) => {
+                        eprintln!(
+                            "pg view '{}': its last name for one object is gone but the hold could not be released ({e}) — the object stays booked until `refs rebuild`",
+                            self.view
+                        );
+                        None
+                    }
+                }
+            }
+            (Released::Held, _) | (Released::Remote(_), None) => None,
+        }
     }
 
     pub fn touch_mtime(&self, ino: i64) {
@@ -3061,14 +3435,16 @@ impl PgEngine {
         // reachable: the placement row lives on the control instance, not on
         // the resolved one.
         let spec = conn_uri;
-        let conn_uri = &resolve_view_uri(conn_uri, view)?;
+        let (home, uri) = resolve_view_home(conn_uri, view)?;
+        let conn_uri = &uri;
         let schema = schema_for(view).ok_or_else(|| {
             format!(
                 "view name '{view}' incompatible with PG schema naming (empty, or longer than 25 bytes)"
             )
         })?;
-        let mut c =
-            Client::connect(conn_uri, NoTls).map_err(|e| format!("postgres connect {e}"))?;
+        let mut c = Client::connect(conn_uri, NoTls).map_err(|e| {
+            format!("cannot reach instance '{home}', which holds view '{view}' ({e})")
+        })?;
         let mut tx = c.transaction().map_err(|e| format!("postgres begin {e}"))?;
         let there = tx
             .query(
@@ -3133,6 +3509,18 @@ impl PgEngine {
             .map_err(|e| format!("postgres drop schema {schema}: {e}"))?;
         tx.commit()
             .map_err(|e| format!("postgres commit (schema and ledger rolled back): {e}"))?;
+        // A fork placed off its base's instance books its holds THERE (see
+        // [`ledger_home`]); its tree is gone, so release them. The tree was
+        // dropped FIRST on purpose — a failed release now only keeps bytes
+        // alive, never frees one this tree named a moment ago.
+        if let Some((ledger, ledger_uri)) = ledger_home(spec, view)? {
+            if let Err(e) = remote_ledger_release(&ledger_uri, &refs) {
+                return Err(format!(
+                    "the tree of '{view}' is removed but its {} ledger hold(s) on instance '{ledger}' could not be released ({e}) — those bytes stay booked and are never freed early; run `refs rebuild` once that instance is reachable",
+                    crate::cli_style::plural(refs.len(), "hold", "holds")
+                ));
+            }
+        }
         // The name is gone: release its placement so it stops counting
         // against the old instance's balance (best effort, see
         // [`forget_view_placement`]).
@@ -3190,17 +3578,57 @@ impl PgEngine {
     ///
     /// `seed == false` creates the fork's OWN tree (schema + root) and copies
     /// nothing, so the caller can place a curated subset with [`graft_tree`].
+    ///
+    /// `instance` (`view fork --pg-instance NAME`) places the fork's tree on
+    /// another instance of a multi-instance store than its base's. Unset, or
+    /// naming the base's own instance, keeps the fork next to its base — the
+    /// one-transaction copy below. Named otherwise, the tree is built on that
+    /// instance and every hold it takes is booked in the BASE's instance
+    /// ledger (see [`fork_tree_off_instance`]); the placement row records both
+    /// homes, which is what every later mount resolves through.
     pub fn fork_tree(
         conn_uri: &str,
         base: &str,
         name: &str,
         seed: bool,
+        instance: Option<&str>,
     ) -> Result<crate::meta::ForkStats, String> {
+        let (base_home, base_uri) = resolve_view_home(conn_uri, base)?;
+        let book = expand_store_spec(conn_uri)?;
+        let (target, target_uri) = match instance {
+            None => (base_home.clone(), base_uri.clone()),
+            Some(req) => match book.by_name(req) {
+                Some(i) => (i.name.clone(), i.uri.clone()),
+                None => {
+                    return Err(format!(
+                        "--pg-instance '{req}' is not an instance of {} (instances: {})",
+                        book.origin,
+                        book.names()
+                    ))
+                }
+            },
+        };
+        if target != base_home && !seed {
+            return Err(format!(
+                "an EMPTY fork is filled by `view graft`, which copies names inside ONE database — create it on its base's instance '{base_home}' (omit --pg-instance) to graft into it"
+            ));
+        }
+        if target != base_home {
+            return Self::fork_tree_off_instance(
+                &book,
+                base,
+                name,
+                &base_home,
+                &base_uri,
+                &target,
+                &target_uri,
+            );
+        }
         // The fork is a NEW tree: it must land on its base's instance, so
         // record that home BEFORE routing (an unplaced name would hash
-        // anywhere, and [`route_multi`] would then refuse the pair).
-        let (home, _) = resolve_view_home(conn_uri, base)?;
-        place_with_home(conn_uri, name, &home)?;
+        // anywhere, and [`route_multi`] would then refuse the pair). An
+        // operator-named instance wins over a stale row, like `view create`.
+        place_with_home(conn_uri, name, &target, instance.is_some())?;
         // Both trees must sit on ONE instance: the copy is a single
         // `INSERT ... SELECT` between two schemas (see [`route_multi`]).
         let conn_uri = &route_multi(conn_uri, &[base, name])?;
@@ -3300,6 +3728,168 @@ impl PgEngine {
         Ok(crate::meta::ForkStats { nodes, blobs })
     }
 
+    /// The off-instance half of [`Self::fork_tree`]: the base's rows are read
+    /// from ONE snapshot on its instance and rebuilt as a fresh tree on
+    /// `target_home` — a `postgres://` connection cannot `INSERT ... SELECT`
+    /// across two databases the way the same-instance copy does.
+    ///
+    /// Order, and what each failure leaves behind:
+    ///
+    /// 1. build the tree on the target (a failure drops it: nothing changed);
+    /// 2. book one hold per distinct blob in the BASE's instance ledger — the
+    ///    ledger the base's deletes consult, so a delete there frees a byte only
+    ///    once this fork has let go of it too (a failure drops the tree);
+    /// 3. write the routing row (a failure drops the tree; holds already booked
+    ///    stay, which only keeps bytes alive until `refs rebuild`).
+    ///
+    /// The target keeps NO ledger of its own for this fork: every later release
+    /// goes back to the base's instance as well (`PgEngine::settle_release`).
+    fn fork_tree_off_instance(
+        book: &PgBook,
+        base: &str,
+        name: &str,
+        base_home: &str,
+        base_uri: &str,
+        target_home: &str,
+        target_uri: &str,
+    ) -> Result<crate::meta::ForkStats, String> {
+        let src = schema_for(base).ok_or_else(|| {
+            format!(
+                "view name '{base}' incompatible with PG schema naming (empty, or longer than 25 bytes)"
+            )
+        })?;
+        let dst = schema_for(name).ok_or_else(|| {
+            format!(
+                "view name '{name}' incompatible with PG schema naming (empty, or longer than 25 bytes)"
+            )
+        })?;
+        // Both instances are dialled before anything is written: a shard that
+        // cannot be reached is reported as exactly that, with nothing changed
+        // on either side.
+        let mut sc = Client::connect(base_uri, NoTls).map_err(|e| {
+            format!("cannot reach instance '{base_home}' holding the base tree: {e}")
+        })?;
+        let mut tc = Client::connect(target_uri, NoTls).map_err(|e| {
+            format!(
+                "cannot reach instance '{target_home}' for the fork's tree: {e}"
+            )
+        })?;
+        if !schema_exists(&mut sc, &src)? {
+            return Err(format!(
+                "no physical base tree '{base}' on instance '{base_home}' — a fork copies a physical view tree"
+            ));
+        }
+        if schema_exists(&mut sc, &dst)? || schema_exists(&mut tc, &dst)? {
+            return Err(format!(
+                "fork target '{name}' already exists — pick another name"
+            ));
+        }
+        // One SELECT, so one snapshot: the copy is the base as of one instant,
+        // whatever a mounted client writes to it meanwhile.
+        let rows = read_graft_rows(&mut sc, &src)?;
+        drop(sc);
+        if !rows.iter().any(|r| r.parent_id.is_none()) {
+            return Err(format!(
+                "base tree '{base}' has no root row — refusing to fork an empty store"
+            ));
+        }
+        let mut blobs: Vec<String> = rows.iter().filter_map(|r| r.data_ref.clone()).collect();
+        blobs.sort();
+        blobs.dedup();
+        // 1) The tree. Provisioned through the engine (schema, tables, root,
+        // ledger table — the shape `view create` makes), then the rows land in
+        // ONE transaction on the target.
+        let built = (|| -> Result<(), String> {
+            drop(
+                PgEngine::open(target_uri, name, false)
+                    .map_err(|e| format!("cannot create fork tree '{name}': {e}"))?,
+            );
+            let mut tx = tc
+                .transaction()
+                .map_err(|e| format!("postgres begin {e}"))?;
+            tx.execute(&format!("DELETE FROM {dst}.node"), &[])
+                .map_err(|e| format!("postgres {e}"))?;
+            {
+                let st = tx
+                    .prepare(&format!(
+                        "INSERT INTO {dst}.node ({COLS}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)"
+                    ))
+                    .map_err(|e| format!("postgres prepare insert into {name}: {e}"))?;
+                // Explicit ids, including the root's NULL parent: the array is
+                // typed by hand because the first element alone (`&i64`) would
+                // pin it to non-optional values.
+                for r in &rows {
+                    let params: [&(dyn ToSql + Sync); 13] = [
+                        &r.id,
+                        &r.parent_id,
+                        &r.name,
+                        &r.is_dir,
+                        &r.data_ref,
+                        &r.link_target,
+                        &r.mode,
+                        &r.uid,
+                        &r.gid,
+                        &r.mtime,
+                        &r.atime,
+                        &r.ctime,
+                        &r.ino,
+                    ];
+                    tx.execute(&st, &params)
+                        .map_err(|e| format!("postgres copy into {name}: {e}"))?;
+                }
+            }
+            // Explicit ids do not advance BIGSERIAL; re-point it above the copied
+            // maximum or the first new node in the fork collides with a copy.
+            tx.query(
+                &format!(
+                    "SELECT setval(pg_get_serial_sequence('{dst}.node','id'), \
+                     COALESCE((SELECT MAX(id) FROM {dst}.node), 1))"
+                ),
+                &[],
+            )
+            .map_err(|e| format!("postgres sequence {name}: {e}"))?;
+            tx.commit()
+                .map_err(|e| format!("postgres commit (fork tree rolled back): {e}"))
+        })();
+        // Anything left on the target after a failed step is removed, so a
+        // retry of the same name starts from nothing.
+        let mut undo = |what: &str| {
+            let _ = tc.batch_execute(&format!("DROP SCHEMA IF EXISTS {dst} CASCADE"));
+            format!(
+                "{what}; the fork tree built on '{target_home}' was dropped and nothing changed — safe to retry"
+            )
+        };
+        if let Err(e) = built {
+            return Err(undo(&e));
+        }
+        // 2) The holds, in the ledger the base's deletes consult.
+        if let Err(e) = remote_ledger_add_many(base_uri, &blobs) {
+            return Err(undo(&e));
+        }
+        // 3) The routing row: home = the shard, ledger = the base's instance.
+        if let Err(e) = write_placement(book, name, target_home, Some(base_home), true) {
+            let _ = tc.batch_execute(&format!("DROP SCHEMA IF EXISTS {dst} CASCADE"));
+            // Without the placement row nothing names the ledger home, so the
+            // holds just booked would keep bytes alive for nobody. Give them
+            // back (best effort); a failed release is the safe side and
+            // `refs rebuild` trims whatever is left.
+            let released = remote_ledger_release(base_uri, &blobs).is_ok();
+            return Err(format!(
+                "{e}; the fork tree built on '{target_home}' was dropped and the {} ledger hold(s) booked on '{base_home}' were {}",
+                blobs.len(),
+                if released {
+                    "released again".to_string()
+                } else {
+                    "not released — they only keep those bytes alive, and `refs rebuild` trims them".to_string()
+                }
+            ));
+        }
+        Ok(crate::meta::ForkStats {
+            nodes: rows.len() as i64,
+            blobs: blobs.len() as i64,
+        })
+    }
+
     /// One node row of a PG tree being read for a graft (same shape as the file
     /// arm's private `GraftRow`): see the module-level [`GraftPgRow`].
     ///
@@ -3328,6 +3918,16 @@ impl PgEngine {
     ) -> Result<crate::meta::GraftStats, String> {
         if items.is_empty() {
             return Err("empty graft plan — nothing to copy".to_string());
+        }
+        // A graft books every blob it copies next to the tree it copies FROM.
+        // A fork placed off its base's instance keeps its ledger with the base
+        // instead (see [`ledger_home`]), so a booking here would land in a
+        // ledger nobody consults and the fork's later delete would free a byte
+        // the source still names. Refuse before anything is read.
+        if ledger_home(conn_uri, dst)?.is_some() {
+            return Err(format!(
+                "fork '{dst}' is placed on another instance than its base and books its shared objects there — a graft cannot add names to it. Re-create the fork on the instance of the tree you graft from (omit --pg-instance, or name that instance) to graft into it"
+            ));
         }
         // Same one-instance rule as a fork: the plan is read from one schema and
         // written into another schema of the SAME database (see [`route_multi`]).
@@ -3966,6 +4566,108 @@ fn ledger_remove_tx<T: TxSql>(tx: &mut T, dr: &str) -> Result<Option<String>, Wr
     }
 }
 
+/// What a write transaction decided about a content key whose LAST name in
+/// this view it removed.
+enum Released {
+    /// Another view still holds the key: nothing to free.
+    Held,
+    /// No view holds it any more: the caller may free the bytes.
+    Free(String),
+    /// The hold is booked on ANOTHER instance (a fork placed off its base's
+    /// instance, see [`ledger_home`]). The tree write commits FIRST — the
+    /// reverse order could leave a committed name with its hold already gone,
+    /// the direction that frees live bytes — so the release runs after it.
+    Remote(String),
+}
+
+/// Open a session to a ledger database, tagged so `pg_stat_activity` tells
+/// these bookings (and the fork's idle ledger pool) apart from tree traffic.
+fn ledger_session(uri: &str) -> Result<Client, postgres::Error> {
+    let mut cfg = postgres::Config::from_str(uri)?;
+    cfg.application_name("grovefs-ledger");
+    cfg.connect(NoTls)
+}
+
+/// Take one hold on `dr` in the ledger of ANOTHER instance: a fork placed off
+/// its base's instance books with its base. Own transaction on a session the
+/// caller supplies ([`PgEngine::ledger_conn`] pools them; one-shot callers
+/// open their own) — a PostgreSQL transaction cannot span two databases, which
+/// is why the caller orders this against its own tree write (see [`Released`]).
+fn remote_ledger_add_on(c: &mut Client, dr: &str) -> Result<(), String> {
+    let mut tx = c
+        .transaction()
+        .map_err(|e| format!("postgres begin: {e}"))?;
+    ledger_add_tx(&mut tx, dr).map_err(write_err_str)?;
+    tx.commit()
+        .map_err(|e| format!("postgres commit (ledger hold): {e}"))
+}
+
+/// Take one hold per key in `drs` in the ledger of ANOTHER instance, in one
+/// statement (a fork just built on a shard books every blob it names with its
+/// base at once). Atomic per row under concurrent holders.
+fn remote_ledger_add_many(uri: &str, drs: &[String]) -> Result<(), String> {
+    if drs.is_empty() {
+        return Ok(());
+    }
+    let mut c = ledger_session(uri).map_err(|e| {
+        format!(
+            "cannot reach the ledger instance {} to book the fork's holds ({e})",
+            redact_uri(uri)
+        )
+    })?;
+    c.execute(
+        &format!(
+            "INSERT INTO {PG_REFS_TABLE} (data_ref, holders) \
+             SELECT k, 1 FROM unnest($1::text[]) AS k \
+             ON CONFLICT (data_ref) DO UPDATE SET holders = {PG_REFS_TABLE}.holders + 1"
+        ),
+        &[&drs.to_vec()],
+    )
+    .map_err(|e| format!("cannot book the fork's holds in the ledger: {e}"))?;
+    Ok(())
+}
+
+/// Drop one hold per key in `drs` in the ledger of ANOTHER instance, and
+/// report how many keys reached zero holders there (each one a byte the
+/// caller may free). Two statements, one transaction: the `DELETE` re-checks
+/// `holders <= 0` after any concurrent booker's row lock, so of two racing
+/// releasers exactly the one that sees the empty row frees it.
+fn remote_ledger_release(uri: &str, drs: &[String]) -> Result<usize, String> {
+    if drs.is_empty() {
+        return Ok(0);
+    }
+    let mut c = ledger_session(uri).map_err(|e| {
+        format!(
+            "cannot reach the ledger instance {} to release a hold ({e})",
+            redact_uri(uri)
+        )
+    })?;
+    remote_ledger_release_on(&mut c, drs)
+}
+
+/// [`remote_ledger_release`] over a session the caller already holds (the
+/// fork's pooled one — see [`PgEngine::ledger_conn`]).
+fn remote_ledger_release_on(c: &mut Client, drs: &[String]) -> Result<usize, String> {
+    let keys: Vec<String> = drs.to_vec();
+    let mut tx = c
+        .transaction()
+        .map_err(|e| format!("postgres begin: {e}"))?;
+    tx.execute(
+        &format!("UPDATE {PG_REFS_TABLE} SET holders = holders - 1 WHERE data_ref = ANY($1)"),
+        &[&keys],
+    )
+    .map_err(|e| format!("cannot release ledger holds: {e}"))?;
+    let freed = tx
+        .execute(
+            &format!("DELETE FROM {PG_REFS_TABLE} WHERE data_ref = ANY($1) AND holders <= 0"),
+            &[&keys],
+        )
+        .map_err(|e| format!("cannot release ledger holds: {e}"))?;
+    tx.commit()
+        .map_err(|e| format!("postgres commit (ledger release): {e}"))?;
+    Ok(freed as usize)
+}
+
 /// What the surviving PG trees name and what the shared ledger books, for an
 /// audit that runs OUTSIDE this process's view cache (`gc` served over the
 /// control plane).
@@ -4071,11 +4773,27 @@ pub fn reference_picture(spec: &str) -> Result<PgPicture, String> {
 /// overwritten with the pre-booking count. Nothing here frees object bytes;
 /// that belongs to the data servers.
 pub fn rebuild_ledger(spec: &str) -> Result<PgLedgerReport, String> {
-    // Every instance holds its OWN `grovefs_refs.holders`, and that ledger is
-    // complete for every share the instance can see (fork/graft refuse
-    // cross-instance pairs), so the recount runs per instance and the report
-    // sums the runs — no more "recount one shard at a time" refusal.
+    // Every instance holds its OWN `grovefs_refs.holders`. That ledger is
+    // complete for every share the instance can see — fork/graft refuse
+    // cross-instance pairs — with ONE exception: a fork placed on another
+    // instance books with its base (see [`ledger_home`]). A recount therefore
+    // counts such a fork's tree into its LEDGER's instance, and must NOT count
+    // it into the instance the tree sits on: a row there would be booked in a
+    // ledger nobody consults, and would keep the byte alive forever once every
+    // real holder had let go.
     let book = expand_store_spec(spec)?;
+    let mut foreign: HashMap<String, HashMap<String, i64>> = HashMap::new();
+    let mut book_elsewhere: HashMap<String, Vec<String>> = HashMap::new();
+    for fork in off_instance_fork_keys(&book)? {
+        for key in &fork.keys {
+            *foreign
+                .entry(fork.ledger.clone())
+                .or_default()
+                .entry(key.clone())
+                .or_insert(0) += 1;
+        }
+        book_elsewhere.entry(fork.home).or_default().push(fork.schema);
+    }
     let mut total = PgLedgerReport {
         trees: 0,
         refs: 0,
@@ -4084,7 +4802,11 @@ pub fn rebuild_ledger(spec: &str) -> Result<PgLedgerReport, String> {
         rows_deleted: 0,
     };
     for inst in &book.instances {
-        let rep = rebuild_ledger_one(&inst.uri)?;
+        let rep = rebuild_ledger_one(
+            &inst.uri,
+            foreign.get(&inst.name),
+            book_elsewhere.get(&inst.name).map_or(&[], Vec::as_slice),
+        )?;
         total.trees += rep.trees;
         total.refs += rep.refs;
         total.holders += rep.holders;
@@ -4094,8 +4816,19 @@ pub fn rebuild_ledger(spec: &str) -> Result<PgLedgerReport, String> {
     Ok(total)
 }
 
-/// Recount ONE instance's ledger against that instance's own schemas.
-fn rebuild_ledger_one(conn_uri: &str) -> Result<PgLedgerReport, String> {
+/// Recount ONE instance's ledger against that instance's own schemas, plus
+/// `foreign`: content keys → holder counts booked in this instance's ledger on
+/// behalf of trees that live elsewhere (forks placed off their base's
+/// instance). Those trees are the base's to protect, so they count as held
+/// here exactly like a local one. `booked_elsewhere` names the schemas on THIS
+/// instance that are such forks: their holds belong to another instance's
+/// ledger, so they are neither counted here nor allowed to keep a row alive
+/// in this one.
+fn rebuild_ledger_one(
+    conn_uri: &str,
+    foreign: Option<&HashMap<String, i64>>,
+    booked_elsewhere: &[String],
+) -> Result<PgLedgerReport, String> {
     let mut c = Client::connect(conn_uri, NoTls).map_err(|e| format!("postgres connect {e}"))?;
     let schemas: Vec<String> = c
         .query(
@@ -4115,6 +4848,9 @@ fn rebuild_ledger_one(conn_uri: &str) -> Result<PgLedgerReport, String> {
         if crate::control::view_from_schema_name(s).is_none() {
             continue;
         }
+        if booked_elsewhere.iter().any(|f| f == s) {
+            continue;
+        }
         let rows = c
             .query(
                 &format!("SELECT DISTINCT data_ref FROM {s}.node WHERE data_ref IS NOT NULL"),
@@ -4129,6 +4865,9 @@ fn rebuild_ledger_one(conn_uri: &str) -> Result<PgLedgerReport, String> {
         for r in rows {
             *truth.entry(r.get::<_, String>(0)).or_insert(0) += 1;
         }
+    }
+    for (dr, held) in foreign.into_iter().flatten() {
+        *truth.entry(dr.clone()).or_insert(0) += held;
     }
     // A database that never opened a view has no ledger table yet; create it
     // (idempotent) instead of failing a recount that has nothing to correct.
@@ -4204,6 +4943,91 @@ fn rebuild_ledger_one(conn_uri: &str) -> Result<PgLedgerReport, String> {
         rows_fixed,
         rows_deleted,
     })
+}
+
+/// One fork whose tree lives on another instance than the ledger its holds
+/// are booked in (see [`PgEngine::fork_tree_off_instance`]).
+struct OffInstanceFork {
+    /// The instance the tree sits on.
+    home: String,
+    /// The instance whose ledger books its holds.
+    ledger: String,
+    schema: String,
+    /// The distinct content keys its tree names, read where the tree lives.
+    keys: Vec<String>,
+}
+
+/// Every fork the placement table books on another instance than its tree's,
+/// read from the rows that carry a `ledger_instance`. A fork whose schema is
+/// gone was already dropped, so nothing is reported for it. One unreadable
+/// instance ABORTS: a partial list would under-count the base's ledger.
+fn off_instance_fork_keys(book: &PgBook) -> Result<Vec<OffInstanceFork>, String> {
+    let mut out = Vec::new();
+    if book.instances.len() <= 1 {
+        return Ok(out);
+    }
+    let rows = placement_table(book, |tx| {
+        tx.query(
+            &format!(
+                "SELECT view, instance, ledger_instance FROM {PG_PLACEMENT_TABLE} WHERE ledger_instance IS NOT NULL"
+            ),
+            &[],
+        )
+        .map_err(|e| format!("postgres read {PG_PLACEMENT_TABLE}: {e}"))
+    })?;
+    // One session per home instance for the whole walk: a deployment with
+    // many forks on one shard would otherwise pay a connect per fork — the
+    // same amplification [`PgEngine::ledger_conn`] removes from the write
+    // path.
+    let mut sessions: HashMap<String, Client> = HashMap::new();
+    for r in rows {
+        let (view, home, ledger): (String, String, String) = (r.get(0), r.get(1), r.get(2));
+        let Some(schema) = schema_for(&view) else {
+            continue;
+        };
+        // A tree nobody can read is not skipped: its holds belong in a ledger
+        // this recount is about to rewrite from scratch, so guessing "nothing"
+        // would under-count that ledger.
+        let home_inst = book.by_name(&home).ok_or_else(|| {
+            format!(
+                "fork '{view}' is placed on instance '{home}', which the store spec {} does not define (instances: {}) — fix the registry file before recounting",
+                book.origin,
+                book.names()
+            )
+        })?;
+        if book.by_name(&ledger).is_none() {
+            return Err(format!(
+                "fork '{view}' books its ledger holds on instance '{ledger}', which the store spec {} does not define (instances: {}) — fix the registry file before recounting",
+                book.origin,
+                book.names()
+            ));
+        }
+        if !sessions.contains_key(&home) {
+            let c = Client::connect(&home_inst.uri, NoTls)
+                .map_err(|e| format!("postgres connect {}: {e}", home_inst.name))?;
+            sessions.insert(home.clone(), c);
+        }
+        let c = sessions.get_mut(&home).expect("session cached above");
+        if !schema_exists(c, &schema)? {
+            continue;
+        }
+        let keys = c
+            .query(
+                &format!("SELECT DISTINCT data_ref FROM {schema}.node WHERE data_ref IS NOT NULL"),
+                &[],
+            )
+            .map_err(|e| format!("cannot read tree {schema}: {e}"))?
+            .iter()
+            .map(|r| r.get::<_, String>(0))
+            .collect();
+        out.push(OffInstanceFork {
+            home,
+            ledger,
+            schema,
+            keys,
+        });
+    }
+    Ok(out)
 }
 
 // ---- portable dumps (export / import) ------------------------------------
@@ -4742,6 +5566,23 @@ pub fn move_view(
             "view '{view}' already lives on instance '{target}' — nothing to move"
         ));
     }
+    // Two trees cannot move. A fork placed off its base's instance books its
+    // holds with the base and the copy below would book them again on the
+    // target; a BASE with such forks would leave their holds behind on the
+    // instance its deletes stop consulting.
+    if let Some((ledger, _)) = ledger_home(spec, view)? {
+        return Err(format!(
+            "fork '{view}' keeps its ledger holds with its base on instance '{ledger}' while its tree lives on '{from}' — it cannot be moved; remove it and fork again with `view fork --pg-instance {target}`"
+        ));
+    }
+    let off = off_instance_forks(spec, view)?;
+    if !off.is_empty() {
+        return Err(format!(
+            "view '{view}' has {} whose trees live on another instance and whose ledger holds are booked here ({}): moving the base would leave those holds on an instance its deletes no longer consult. Remove those forks, or leave the base on '{from}'",
+            crate::cli_style::plural(off.len(), "fork", "forks"),
+            off.join(", ")
+        ));
+    }
     // 1) Snapshot the source. A RepeatableRead dump cannot tear, but a live
     //    mount makes the copy stale the moment it commits — the CLI's mount
     //    guard runs before this; nothing here re-checks it.
@@ -4782,7 +5623,7 @@ pub fn move_view(
     //    rolls the target side back — a provisioned-but-unreferenced schema
     //    would refuse the retry (a row-count mismatch) and confuse the
     //    operator more than a clean "nothing changed".
-    if let Err(e) = write_placement(&book, view, target, true) {
+    if let Err(e) = write_placement(&book, view, target, None, true) {
         if let Ok(mut c) = Client::connect(&tgt.uri, NoTls) {
             let _ = c.batch_execute(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"));
         }
@@ -6111,6 +6952,95 @@ mod shard_tests {
         assert!(e.contains(":2: duplicate instance name 'a'"), "{e}");
         let e = probe("empty", "# only a comment\n");
         assert!(e.contains("no instance lines"), "{e}");
+    }
+
+    /// The FIELD form of a registry line builds the same instance the URI form
+    /// does — one line names the shard's address, account and database plainly,
+    /// with no password to percent-encode by hand. Both forms mix in one file.
+    #[test]
+    fn expand_store_spec_reads_field_form_lines() {
+        let path = std::env::temp_dir().join(format!("grovefs_reg_fields_{}.conf", std::process::id()));
+        std::fs::write(
+            &path,
+            "# first entry = control plane\n\
+             main | 10.0.0.1 | grove | s3cret | grovefs\n\
+             shard2 | 10.0.0.2:5433 | grove | p@ss:w/rd% | grovefs\n\
+             v6 | [::1]:5434 | grove | pw | grovefs\n\
+             v6bare | ::1 | grove | pw | grovefs\n\
+             team1 = postgres://grove:pw@10.0.0.3:5432/team1\n",
+        )
+        .unwrap();
+        let book = expand_store_spec(&format!("file:{}", path.display()));
+        let _ = std::fs::remove_file(&path);
+        let book = book.unwrap();
+        assert_eq!(book.names(), "main, shard2, v6, v6bare, team1");
+        assert_eq!(book.control().name, "main", "the first line carries the control plane");
+        // No port written: PostgreSQL's own default, spelled out in the URI.
+        assert_eq!(
+            book.control().uri,
+            "postgres://grove:s3cret@10.0.0.1:5432/grovefs"
+        );
+        // Every character outside RFC 3986's unreserved set is encoded, so
+        // `@`, `:`, `/` and `%` in a password cannot reshape the URI.
+        assert_eq!(
+            book.by_name("shard2").unwrap().uri,
+            "postgres://grove:p%40ss%3Aw%2Frd%25@10.0.0.2:5433/grovefs"
+        );
+        assert_eq!(
+            book.by_name("v6").unwrap().uri,
+            "postgres://grove:pw@[::1]:5434/grovefs"
+        );
+        assert_eq!(
+            book.by_name("v6bare").unwrap().uri,
+            "postgres://grove:pw@[::1]:5432/grovefs"
+        );
+        assert_eq!(
+            book.by_name("team1").unwrap().uri,
+            "postgres://grove:pw@10.0.0.3:5432/team1"
+        );
+    }
+
+    /// A bad field line is refused with its file, line number and the field
+    /// that is wrong — and nothing is guessed from the rest of the line.
+    #[test]
+    fn expand_store_spec_reports_bad_field_lines() {
+        let dir = std::env::temp_dir();
+        let probe = |tag: &str, text: &str| {
+            let path = dir.join(format!(
+                "grovefs_reg_fbad_{}_{}.conf",
+                std::process::id(),
+                tag
+            ));
+            std::fs::write(&path, text).unwrap();
+            let r = expand_store_spec(&format!("file:{}", path.display()));
+            let _ = std::fs::remove_file(&path);
+            r.unwrap_err()
+        };
+        let e = probe("fields", "main | 10.0.0.1 | grove | pw\n");
+        assert!(e.contains(":1: expected 5 `|`-separated fields"), "{e}");
+        assert!(e.contains("found 4"), "{e}");
+        let e = probe("name", "bad name | 10.0.0.1 | grove | pw | db\n");
+        assert!(e.contains(":1: instance name 'bad name' must be 1-24 chars"), "{e}");
+        let e = probe("addr", "main | postgres://10.0.0.1/db | grove | pw | db\n");
+        assert!(
+            e.contains(":1: instance 'main': address 'postgres://10.0.0.1/db' is not a bare host[:port]"),
+            "{e}"
+        );
+        let e = probe("port", "main | 10.0.0.1:70000 | grove | pw | db\n");
+        assert!(e.contains(":1: instance 'main': port '70000' is not a TCP port number"), "{e}");
+        let e = probe("portx", "main | 10.0.0.1:five | grove | pw | db\n");
+        assert!(e.contains("port 'five' is not a TCP port number"), "{e}");
+        let e = probe("user", "main | 10.0.0.1 | g@rove | pw | db\n");
+        assert!(e.contains(":1: instance 'main': user 'g@rove' must be a role name"), "{e}");
+        let e = probe("db", "main | 10.0.0.1 | grove | pw | a/b\n");
+        assert!(e.contains(":1: instance 'main': database 'a/b' must be a database name"), "{e}");
+        // A name is a name in either form: the second spelling of one is a
+        // duplicate.
+        let e = probe(
+            "dupf",
+            "a = postgres://a@h/db\na | 10.0.0.1 | grove | pw | db\n",
+        );
+        assert!(e.contains(":2: duplicate instance name 'a'"), "{e}");
     }
 
     /// A bare comma list auto-names its databases pg1..pgN positionally; the

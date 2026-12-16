@@ -6,6 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- Cross-instance forks on the multi-instance PostgreSQL tier: `view fork --pg-instance NAME`
+  (MCP `fork_view` argument `instance`) copies the tree onto another registry instance while every
+  `data_ref` hold stays booked in the base view's instance, so the ledger remains single-instance.
+  The placement row records both homes — `view_placement.instance` for the tree, the nullable
+  `ledger_instance` for the ledger — and a mount resolves the fork through that row while every
+  later unlink/rename/link booking returns to the ledger's instance, so the shard's own ledger
+  never holds a row for it. Guards, each refusing by name: such a fork rejects `graft` (grafting
+  copies within one database) and `view move` (moving the tree would strand the ledger), its base
+  view rejects `view move` too, and `--empty` with `--pg-instance` is rejected because an empty
+  fork is filled by `graft`. `refs rebuild` follows the same rule and clears rows it wrote for the
+  fork on the tree's instance. Per-view bookings share one pooled session to the ledger instance
+  (4 idle, visible as `application_name='grovefs-ledger'`) and a release is never retried: a lost
+  reply leaves the hold booked for `refs rebuild` to trim rather than free bytes another tree
+  still names. The console's fork dialog grows an instance selector once the store reports more
+  than one instance. Version boundary, stated because it is silent: a member that does not know
+  the `ledger_instance` column books those holds on the shard's own ledger and the delete path
+  then judges them freed, so remove cross-instance forks and run `refs rebuild` before scaling
+  down or rolling back. Proven by `tests/fork_shard.rs`, 7 real-database integration tests that
+  self-skip when a second database is unreachable.
+
 ### Changed
 - The two documentation pages are Markdown now, so they render natively on GitHub instead of
   needing a download-and-open step: `docs/docs.html` -> `docs/docs.md` (Chinese) plus

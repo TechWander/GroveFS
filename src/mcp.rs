@@ -263,11 +263,17 @@ pub trait ControlStore: Send + Sync {
     /// false` creates the fork's OWN empty tree (root only) for
     /// [`Self::graft_tree`] to fill with a curated subset. Both backends can do
     /// this in one transaction; neither refuses.
+    ///
+    /// `instance` (`view fork --pg-instance NAME`) names the PostgreSQL
+    /// instance the fork's tree is placed on. `None` — or the base's own
+    /// instance — keeps the fork next to its base. A store without instances
+    /// (SQLite) refuses the flag by name rather than ignoring it.
     fn create_fork_tree(
         &self,
         base: &str,
         name: &str,
         seed: bool,
+        instance: Option<&str>,
     ) -> Result<crate::meta::ForkStats, String>;
     /// Graft a curated subset of `src`'s names into `dst`'s own tree, renaming
     /// each entry to its destination basename (a SQLite row copy, a cross-schema
@@ -597,7 +603,13 @@ impl ControlStore for FileControlStore {
         base: &str,
         name: &str,
         seed: bool,
+        instance: Option<&str>,
     ) -> Result<crate::meta::ForkStats, String> {
+        if let Some(req) = instance {
+            return Err(format!(
+                "--pg-instance '{req}' names an instance of a multi-instance PostgreSQL store; this store keeps every view in a local SQLite file and has none — omit the flag"
+            ));
+        }
         crate::meta::fork_view_with(&self.base, base, name, seed)
     }
 
@@ -896,12 +908,14 @@ impl ControlStore for PgControlStore {
         base: &str,
         name: &str,
         seed: bool,
+        instance: Option<&str>,
     ) -> Result<crate::meta::ForkStats, String> {
         // The copy is a `INSERT ... SELECT` between two schemas plus one ledger
         // statement, in the same transaction (see `pg_store::PgEngine::fork_tree`).
         // `spec` (not `pool.uri()`): the pair is routed to the instance that
-        // owns both trees, and refused if they hash to different ones.
-        crate::pg_store::PgEngine::fork_tree(&self.spec, base, name, seed)
+        // owns both trees, and refused if they hash to different ones — unless
+        // `instance` places the fork on that other instance on purpose.
+        crate::pg_store::PgEngine::fork_tree(&self.spec, base, name, seed, instance)
     }
 
     fn graft_tree(
@@ -932,7 +946,9 @@ impl ControlStore for PgControlStore {
         // names are gone but its holds are still booked.
         crate::pg_store::PgEngine::remove_view(&self.spec, name)
             .map(|_| ())
-            .map_err(|e| format!("removed the definition but cannot drop the fork tree: {e}"))
+            .map_err(|e| format!(
+                "removed the definition but cannot drop the fork tree: {e} — the tree and its placement row are still in place; once that instance is reachable again, drop the tree's schema and its `view_placement` row there, then run `grovefs refs rebuild`, which trims the holds it booked"
+            ))
     }
 
     fn open_ro_view(&self, view: &str) -> Result<Arc<dyn MetaProvider>, String> {
@@ -1126,7 +1142,13 @@ impl ControlStore for TreedbControlStore {
         base: &str,
         name: &str,
         seed: bool,
+        instance: Option<&str>,
     ) -> Result<crate::meta::ForkStats, String> {
+        if let Some(req) = instance {
+            return Err(format!(
+                "--pg-instance '{req}' names an instance of a multi-instance PostgreSQL store; treedb places a fork on its base's engine — omit the flag"
+            ));
+        }
         // An engine-side duplicate is the honest refusal: the file store's
         // duplicate gates all key on local db files, which this backend has
         // none of. The fork seeds on its BASE's instance (the cross-instance
@@ -1687,18 +1709,23 @@ pub fn check_def_name_kind(name: &str, text: &str) -> Result<(), String> {
 /// file's rows, PostgreSQL copies one schema's rows into another — each in a
 /// single transaction.
 pub fn fork_view(store: &dyn ControlStore, name: &str, base: &str) -> Result<Vec<OutLine>, String> {
-    fork_view_seeded(store, name, base, true)
+    fork_view_seeded(store, name, base, true, None)
 }
 
 /// [`fork_view`] with the seeding choice spelled out: `seed == false` records
 /// the same `fork <base>` definition but leaves the tree EMPTY (root only), to
 /// be filled by [`graft_view`]. A fork's mount semantics do not depend on how
 /// many names it started with.
+///
+/// `instance` (`view fork --pg-instance NAME`) places the fork's tree on one
+/// instance of a multi-instance PostgreSQL store other than its base's; `None`
+/// keeps the fork on the base's instance.
 pub fn fork_view_seeded(
     store: &dyn ControlStore,
     name: &str,
     base: &str,
     seed: bool,
+    instance: Option<&str>,
 ) -> Result<Vec<OutLine>, String> {
     if !valid_view_name(name) {
         return Err(format!(
@@ -1736,7 +1763,7 @@ pub fn fork_view_seeded(
             store.describe()
         ));
     }
-    let stats = store.create_fork_tree(base, name, seed)?;
+    let stats = store.create_fork_tree(base, name, seed, instance)?;
     // Record the definition only AFTER the tree exists, so a crash never leaves
     // a name that resolves to a missing tree. A failed write rolls the fresh
     // tree back (best effort) rather than leaving an unreferenced tree behind.
@@ -2943,13 +2970,14 @@ pub fn tool_defs() -> Value {
             "name": "fork_view",
             "title": "Fork view",
             "annotations": annot("Fork view", false, false, false),
-            "description": "Create a FORK: an INDEPENDENT metadata tree named `name`, seeded as a point-in-time copy of the physical view `base`. Content bytes are SHARED through the cross-view ledger (no copies), so the fork costs metadata only. Structure (mkdir/rename/unlink/symlink/link) is WRITABLE; content writes (write/truncate) are refused with EROFS client-side. Deleting a name in the fork removes only the fork's own metadata — the base tree is untouched, and a shared object is freed only when no view holds a name for it. With `seed: false` the fork's tree starts EMPTY (root only) so a curated subset can be placed with `graft_view`. Works on both metadata backends: a SQLite view copies a db file's rows, a PostgreSQL view copies one schema into another — each in a single transaction.",
+            "description": "Create a FORK: an INDEPENDENT metadata tree named `name`, seeded as a point-in-time copy of the physical view `base`. Content bytes are SHARED through the cross-view ledger (no copies), so the fork costs metadata only. Structure (mkdir/rename/unlink/symlink/link) is WRITABLE; content writes (write/truncate) are refused with EROFS client-side. Deleting a name in the fork removes only the fork's own metadata — the base tree is untouched, and a shared object is freed only when no view holds a name for it. With `seed: false` the fork's tree starts EMPTY (root only) so a curated subset can be placed with `graft_view`. Works on both metadata backends: a SQLite view copies a db file's rows, a PostgreSQL view copies one schema into another — each in a single transaction. With a multi-instance PostgreSQL store (`--meta-store file:/path/…`) `instance` places the fork's tree on another instance (a shard database): the tree lives there, while the base's own instance keeps the fork's ledger holds. Such a fork cannot be grafted into or moved.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": str_prop("Fork view name (one safe path element, must differ from base)"),
                     "base": str_prop("Physical base view whose tree seeds the fork"),
                     "seed": json!({"type":"boolean","description":"Copy the base's names into the fork (default true). false creates an EMPTY fork tree (root only) to fill with graft_view — nothing is copied, so a curated subset costs nothing extra."}),
+                    "instance": str_prop("Multi-instance PostgreSQL only: registry name of the instance that holds the fork's tree; omit (or name the base's own instance) to keep the fork next to its base. The ledger holds stay booked on the base's instance."),
                     "db_path": str_prop("Metadata root; defaults to the server's --meta-dir/--home (ignored under a PG-bound server — one URI-bound control plane serves every slot)")
                 },
                 "required": ["name", "base"]
@@ -3193,7 +3221,11 @@ pub fn call_tool(name: &str, args: &Value, default_store: &Arc<dyn ControlStore>
                 Err(e) => return e,
             };
             let seed = args.get("seed").and_then(|v| v.as_bool()).unwrap_or(true);
-            match fork_view_seeded(store, &vname, &vbase, seed) {
+            // `instance` (`view fork --pg-instance`): checked by the store, which
+            // is the only holder of the registry — a SQLite-bound tool refuses
+            // it by name.
+            let instance = args.get("instance").and_then(|v| v.as_str());
+            match fork_view_seeded(store, &vname, &vbase, seed, instance) {
                 Ok(lines) => ok_lines(lines),
                 Err(e) => err(e),
             }
@@ -4675,6 +4707,19 @@ mod tests {
         // Fork the real tree: 3 entries (root+docs+a.md), 1 shared blob.
         let f = call(31, "fork_view", json!({"name": "lab", "base": "base"}));
         assert!(text(&f).contains("forked view 'lab' from base 'base': 3 entries, 1 shared object"));
+        // `instance` is a real tool parameter: a SQLite-bound server refuses it
+        // by name instead of ignoring it (the same verdict the CLI flag prints).
+        let noinst = call(
+            39,
+            "fork_view",
+            json!({"name": "lab2", "base": "base", "instance": "shard2"}),
+        );
+        assert_eq!(noinst["result"]["isError"], true);
+        assert!(
+            text(&noinst).contains("local SQLite"),
+            "{}",
+            text(&noinst)
+        );
         // The fork's def travels WITH ITS OWN TREE: same directory as lab.db.
         assert_eq!(
             std::fs::read_to_string(home.join("meta/base/lab/lab.layout")).unwrap(),
