@@ -6497,13 +6497,15 @@ mod pool_tests {
     /// is in the list because the shard pool's share of the budget is argued
     /// there and nowhere else; the READMEs and the USAGE pair are in it because a
     /// figure an operator copies out of them is a figure they will deploy.
-    const LEDGER_DOCS: [&str; 7] = [
+    const LEDGER_DOCS: [&str; 9] = [
         "README.md",
         "README.zh.md",
         "USAGE.md",
         "USAGE.en.md",
-        "docs/docs.html",
-        "docs/deploy.html",
+        "docs/docs.md",
+        "docs/docs.en.md",
+        "docs/deploy.md",
+        "docs/deploy.en.md",
         "docs/adr/0006-view-sharding.md",
     ];
 

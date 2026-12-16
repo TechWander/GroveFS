@@ -31,8 +31,10 @@ DOC_FILES = [
     "README.zh.md",
     "USAGE.md",
     "USAGE.en.md",
-    "docs/docs.html",
-    "docs/deploy.html",
+    "docs/docs.md",
+    "docs/docs.en.md",
+    "docs/deploy.md",
+    "docs/deploy.en.md",
 ]
 
 # 文档里的占位与别家工具的参数:不该拿去跟任何 grovefs 命令比对。
@@ -45,16 +47,15 @@ FOREIGN = {
 
 # 命令起点:二进制名(可带路径)或文档里定义的替身。前后标点在外面剥。
 ANCHOR = re.compile(r"(?:[\w./-]*grovefs(?:\.exe)?|\$Y(?![\w-])|\$G(?![\w-]))")
-# 一条示例的终止符:反引号/表格竖线/分命令/重定向/注释/变量展开,以及下面
-# doc_text() 给 HTML 代码片段打的边界标记。
-STOP_CHARS = set("`|;&#\x02\x03")
+# 一条示例的终止符:反引号/表格竖线/分命令/重定向/注释/变量展开。
+STOP_CHARS = set("`|;&#")
 FLAG = re.compile(r"--([a-z][a-z0-9-]*)")
 # clap 的 Options 段:短参行缩进 2、长参行缩进 6;下面 10 空格缩进的说明文字里
 # 也写着别的命令的参数,所以必须按缩进把它们排掉。
 OPTION_DEF = re.compile(r"^(?:  (?:-[A-Za-z], )?|      )--([a-z][a-z0-9-]*)\b(.*)$")
 COMMAND_ROW = re.compile(r"^  ([a-z][a-z0-9-]*)\b")
 CJK = re.compile(r"[\u3000-\u30ff\u4e00-\u9fff，。、（）；：]")
-TRIM = "`\"'()[]*<>=" + "\x02\x03"
+TRIM = "`\"'()[]*<>="
 
 
 def is_anchor(tok: str) -> bool:
@@ -128,19 +129,10 @@ def help_tree(binary: str):
 
 
 def doc_text(root: str, rel: str) -> str:
-    """文档正文:HTML 去标签并解实体,Markdown 原样。行号必须与磁盘一致,所以
-    删掉的东西里带几个换行就补回几个;代码片段(<code>)换成边界标记,因为一行
-    表格文字里常并列写着两条命令与两个参数。"""
-    raw = open(os.path.join(root, rel), encoding="utf-8", errors="replace").read()
-    if rel.endswith(".html"):
-        keep_nl = lambda m: "\n" * m.group(0).count("\n") + " "
-        raw = re.sub(r"<style>.*?</style>", keep_nl, raw, flags=re.S)
-        raw = raw.replace("<code>", "\x02").replace("</code>", "\x03")
-        raw = re.sub(r"<[^>]+>", keep_nl, raw)
-        for a, b in (("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"),
-                     ("&quot;", '"'), ("&#39;", "'"), ("&nbsp;", " ")):
-            raw = raw.replace(a, b)
-    return raw
+    """文档正文:Markdown 原样。行号必须与磁盘一致,所以这一层不做任何删除;
+    代码片段就是反引号,而反引号本来就在 `STOP_CHARS`/`TRIM` 里,所以一行表格
+    文字里并列写着两条命令与两个参数时,它们天然被切开。"""
+    return open(os.path.join(root, rel), encoding="utf-8", errors="replace").read()
 
 
 def tokens_from(text: str, i: int, line_of):

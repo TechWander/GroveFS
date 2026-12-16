@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# GroveFS 文档口径检查 —— 改过 README.md / README.zh.md / USAGE.md / USAGE.en.md / docs/*.html 后跑一遍。
+# GroveFS 文档口径检查 —— 改过 README.md / README.zh.md / USAGE.md / USAGE.en.md / docs/*.md 后跑一遍。
 # 用法: bash skills/grovefs-docs/scripts/doccheck.sh [仓库根目录]
 #   GROVEFS_BIN=/path/to/grovefs  指定用来跑 --help 的二进制(默认 target/release/grovefs)
 # 退出码: 0=干净; 1=有需处理的命中或结构错误。
-# 检查项: 1 变更叙述 / 2 参数集合对账 / 2b 示例参数按子命令对账 / 3 HTML 结构 /
+# 检查项: 1 变更叙述 / 2 参数集合对账 / 2b 示例参数按子命令对账 / 3 Markdown 结构 /
 #   4 新增用字 / 5 mount 坐标 / 6 套件断言数(+ 判红自测 + 回写自测)。
 set -uo pipefail
 
 # 用 readlink -f 解链:.qoder/skills/ 下是符号链,不解会算错仓库根
 ROOT="${1:-$(cd "$(dirname "$(readlink -f "$0")")/../../.." && pwd)}"
-DOCS=("$ROOT/README.md" "$ROOT/README.zh.md" "$ROOT/USAGE.md" "$ROOT/USAGE.en.md" "$ROOT/docs/docs.html" "$ROOT/docs/deploy.html")
+DOCS=("$ROOT/README.md" "$ROOT/README.zh.md" "$ROOT/USAGE.md" "$ROOT/USAGE.en.md" "$ROOT/docs/docs.md" "$ROOT/docs/docs.en.md" "$ROOT/docs/deploy.md" "$ROOT/docs/deploy.en.md")
 BIN="${GROVEFS_BIN:-$ROOT/target/release/grovefs}"
 rc=0
 say() { printf '\n== %s ==\n' "$1"; }
@@ -67,8 +67,7 @@ walk() {
 if [ -x "$BIN" ]; then
   walk ""
   sort -u -o "$real" "$real"
-  # 文档侧:先剥掉 docs.html 的 <style> 块(CSS 自定义属性 --accent/--card/… 不是参数),
-  # 再剥掉**讲运维配方那一行**——配方脚本(`.bneck/*.sh`)的选项(`--yes`/`--list`/
+  # 文档侧:先剥掉**讲运维配方那一行**——配方脚本(`.bneck/*.sh`)的选项(`--yes`/`--list`/
   # `--rebuild-ledger`/`--no-drop`…)是配方的接口,不是 grovefs 的接口,列进 FOREIGN
   # 白名单等于放行今后任何同名臆造参数(`yes`、`list` 都是通用词),按行识别比按名字豁免准确。
   # 识别按脚本 basename 而不是完整路径:散文里常只写短名(如「`pg_drop_views.sh --rebuild-ledger`
@@ -79,11 +78,16 @@ if [ -x "$BIN" ]; then
   # `--yes`/`--list` 于是被读成文档臆造参数。所以允许指到主检出,并在空集时自报降级。
   for s in "${GROVEFS_RECIPE_DIR:-$ROOT/.bneck}"/*.sh; do [ -e "$s" ] && basename "$s"; done > "$recs"
   degraded=0
+  # 文档侧最先剥掉的是**链接目标**:`](…)` 里的页内锚点 slug 用 `--` 表示「两个连字符」
+  # (GitHub slug 把空格换成 `-`,原文 `… —— the directory stays where it is` 于是长成
+  # `#1411-…--the-directory-stays-where-it-is`),`--` 正则会把整条 slug 读成一个参数。
+  # 锚点不是命令,所以只保留链接文字(那才是给读者看的措辞),目标一律换成占位。
+  mdtext() { for f in "${DOCS[@]}"; do cat "$f"; done \
+      | sed -E 's/\]\([^)]*\)/](LINK)/g'; }
   if [ -s "$recs" ]; then
-    for f in "${DOCS[@]}"; do sed '/<style>/,/<\/style>/d' "$f"; done \
-      | grep -vF -f "$recs" > "$dtxt"
+    mdtext | grep -vF -f "$recs" > "$dtxt"
   else
-    for f in "${DOCS[@]}"; do sed '/<style>/,/<\/style>/d' "$f"; done > "$dtxt"
+    mdtext > "$dtxt"
     degraded=1
   fi
   # 同一条规矩用于**别家工具的命令行**:`cargo test --release --test meta_ledger -- --ignored
@@ -152,9 +156,9 @@ GROVEFS_BIN="$BIN" python3 "$(dirname "$(readlink -f "$0")")/flagcheck.py" "$ROO
 # 全报红、同时正确归属的那几条全不报红。
 GROVEFS_BIN="$BIN" python3 "$(dirname "$(readlink -f "$0")")/flagcheck.py" "$ROOT" --selftest || rc=1
 
-# ---------- 3. HTML 结构(两份页:标签闭合 + 页内锚点 + 跨页引用) ----------
-say "3. docs/*.html 结构(标签闭合 / 锚点 / 断链)"
-python3 "$(dirname "$(readlink -f "$0")")/htmlcheck.py" "${DOCS[@]: -2}" || rc=1
+# ---------- 3. Markdown 结构(四份页:围栏闭合 + 页内锚点 + 跨页引用) ----------
+say "3. docs/*.md 结构(围栏 / 锚点 / 断链 / .html 残留)"
+python3 "$(dirname "$(readlink -f "$0")")/mdcheck.py" "${DOCS[@]: -4}" || rc=1
 
 # ---------- 4. 新增用字校验(抓自打错字) ----------
 say "4. 新增用字校验(文档历史上没出现过的汉字 = 逐个确认是否错字)"
@@ -162,7 +166,8 @@ if command -v git >/dev/null 2>&1 && git -C "$ROOT" rev-parse --git-dir >/dev/nu
   python3 - "$ROOT" <<'PY' || rc=1
 import subprocess, sys, re
 root = sys.argv[1]
-files = ["README.md", "README.zh.md", "USAGE.md", "USAGE.en.md", "docs/docs.html", "docs/deploy.html"]
+files = ["README.md", "README.zh.md", "USAGE.md", "USAGE.en.md",
+         "docs/docs.md", "docs/docs.en.md", "docs/deploy.md", "docs/deploy.en.md"]
 diff = subprocess.run(["git", "-C", root, "diff", "-U0", "--"] + files,
                       capture_output=True, text=True).stdout
 added = [l[1:] for l in diff.splitlines() if l.startswith("+") and not l.startswith("+++")]
@@ -201,7 +206,7 @@ python3 "$(dirname "$(readlink -f "$0")")/mountcheck.py" "$ROOT" || rc=1
 # 套件的绿灯。自测同样 fail-closed：没有注入目标时它什么都没验过，不能报「注入自测 OK」。
 say "6. 套件断言数对账(真值 = 每套件最近一次 GREEN 实跑)"
 python3 "$(dirname "$(readlink -f "$0")")/suitenumbers.py" "$ROOT" || rc=1
-# 闸门得证明自己拉得响:把六份文档里每个复述的数字 +1 注入一份临时副本,
+# 闸门得证明自己拉得响:把八份文档里每个复述的数字 +1 注入一份临时副本,
 # 三条归属规则(挨着名字 / 行内最近套件名 / 明细行)必须都红,否则这一项等于没检查。
 if python3 "$(dirname "$(readlink -f "$0")")/suitenumbers.py" "$ROOT" --selftest > /tmp/doccheck-selftest.out 2>&1; then
   tail -1 /tmp/doccheck-selftest.out | sed 's/^/  /'

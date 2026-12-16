@@ -53,7 +53,7 @@ GROVEFS_BIN="$PWD/target/release/grovefs" \
   python3 skills/grovefs-docs/scripts/flagcheck.py .
 GROVEFS_BIN="$PWD/target/release/grovefs" \
   python3 skills/grovefs-docs/scripts/mountcheck.py .
-python3 skills/grovefs-docs/scripts/htmlcheck.py docs/docs.html docs/deploy.html
+python3 skills/grovefs-docs/scripts/mdcheck.py
 ```
 
 Mainers with the full local bench harness can also run:

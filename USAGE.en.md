@@ -67,7 +67,7 @@ Data and views are **separate by nature**: a view is just "a directory tree + po
 | token / API key | A token is the cluster admission gate (one shared passphrase); an API key is a per-caller, revocable credential that can be bound to a view / marked read-only (§3.5.1) |
 | control plane / mount plane | Control plane = `grovefs mcp`'s view-definition management interface; mount plane = the FUSE client's connections to meta/data — the two gates are independent and their scopes never cross (§6) |
 
-> Readers who haven't yet built a "FUSE / mount / object storage" mental model should first read the web manual docs.html's "§0 zero-base primer" (six keywords, what you do and don't need to know, minimum hardware requirements).
+> Readers who haven't yet built a "FUSE / mount / object storage" mental model should first read the full manual docs/docs.md's "§0 zero-base primer" (six keywords, what you do and don't need to know, minimum hardware requirements).
 
 ### Common parameters: what they govern first, then how to write them
 
@@ -335,7 +335,7 @@ The only entry point for creating a base view is `view create --view` (which fir
 
 > "Can content be written" is a hard contract: a derived mount is a read-only mount on the client; fork allows structural ops, and `write`/`truncate` return `EROFS` from the client. The server adds a separate `EPERM` gate on write-intent against derived names, so bypassing the client still can't write. **None of derived/alias/fork is a security boundary** — anyone who can mount the base name still sees the whole tree; use independent views + token/API key for hard isolation (§6).
 
-**When a write fails, at which step the error surfaces** (ops troubleshooting quick reference; per-`open` probe echo and causes in docs.html §12):
+**When a write fails, at which step the error surfaces** (ops troubleshooting quick reference; per-`open` probe echo and causes in docs/docs.md §12):
 
 | Form | Structural write<br>mkdir/rename/unlink | Content write · truncate class<br>`O_TRUNC`/`truncate` | Content write · append/plain write<br>`write()` on `O_WRONLY`/`O_APPEND` | shell `>>` append appearance |
 | --- | --- | --- | --- | --- |
@@ -1538,7 +1538,7 @@ grovefs web: management console on http://127.0.0.1:15687/
   sessions      : 8h idle window, 4 worker thread(s)
 ```
 
-Open that address in a browser; for a remote host use an SSH tunnel (`ssh -L 8787:127.0.0.1:15687 store-host`) or a reverse proxy (§11, `docs/deploy.html`).
+Open that address in a browser; for a remote host use an SSH tunnel (`ssh -L 8787:127.0.0.1:15687 store-host`) or a reverse proxy (§11, `docs/deploy.md`).
 
 **Creating accounts and delegating** — an account may exist before it governs anything; `grant add` is what gives it ground, and the object of a grant is a **base view**, not a leaf:
 
@@ -1885,7 +1885,7 @@ What exactly is stored in one storage root (`<meta-dir>` or a local `--home`), a
    └─ views/*.layout        populated only under the `flat` layout: derived / alias / fork definitions (derived = a `base <B>` line plus rule lines; alias = a single `alias <R>` line; fork = a single `fork <B>` line — any of the three may sit anywhere in the file, comments and blank lines skipped); under the nested default these definitions sit inside their own base directory instead, so this directory is normally empty, and resolution always scans the whole meta/
 ```
 
-- **Field-by-field glossary**: `node`'s 13 fields (incl. the division between `ino` and `id`, `mode` storing only permission bits, times in seconds), `ctrl.epoch`, `locks`' 9 fields (the lease and `sid` renewal), `refs.holders`' counting semantics, and the read path each of the 4 indexes supports, see the web manual `docs.html` §8.1.1 (with real `sqlite3` query echoes); this section gives only a one-screen reference.
+- **Field-by-field glossary**: `node`'s 13 fields (incl. the division between `ino` and `id`, `mode` storing only permission bits, times in seconds), `ctrl.epoch`, `locks`' 9 fields (the lease and `sid` renewal), `refs.holders`' counting semantics, and the read path each of the 4 indexes supports, see the full manual `docs/docs.md` §8.1.1 (with real `sqlite3` query echoes); this section gives only a one-screen reference.
 - **The name-resolution chain**: `mount --view X` → `M_OPEN(X)` → the server scans the whole `meta/` for `X`'s definition (nested default: `meta/<base>/lens_D.layout` and `meta/<base>/bias_A.layout` inside the base view's directory, a fork's `meta/<base>/X/X.layout` inside its own tree directory; flat: `meta/views/X.layout`):
   contains a `base <B>` line (derived) → opens the physical tree `meta/<B>/<B>.db`, applies the rule lines as a `LayoutMeta` lens, mounts read-only;
   contains an `alias <R>` line → applies no rules, the name lands directly on the real tree `meta/<R>/<R>.db`, whole tree writable, the real name refused to mount;
@@ -2170,7 +2170,7 @@ The client mount command only swaps its bootstrap (`--manager host:port --roster
 
   Semantic invariants: `view list` merges across instances; `refs --meta-store … rebuild` **recomputes per instance and sums** (a multi-URI is not refused); server-side `gc` (`gc.scan`/`gc.apply`) **scans the cross-instance union** — every instance's ledger and trees are counted before an orphan is declared; fork/graft source and target must sit on the same instance (one `INSERT … SELECT` cannot cross databases), different instances are refused naming both landing spots rather than connecting to the wrong server. Adding a machine to the instance set **does not move** already-placed views (placement rows rule); it only affects the balancing of new views.
 
-  Boundaries (deliberately so): ① **one instance = one independent "metadata + content" domain** — `grovefs_refs.holders` has one ledger per instance (SQL transactions cannot cross databases), but fork/graft refusing cross-instance pairs guarantees **the ledger is complete for every sharing it can see** (same transaction as the tree write), so each instance must have its own data-server; ② capacity formula: `Σ instances (max_connections − ops headroom) / (write floor + read floor)` (default tier `/ 12`) simultaneously live views — **a second database on the same cluster buys no capacity** (`max_connections` is per cluster process); real scale-out is separate PG processes/hosts; ③ the "base view deletes a file and references dangle" problem does not exist (derived/alias/fork place with their base on the same instance; cross-instance refusal comes first); ④ **high availability is per-instance**: streaming replication / PITR configured independently per instance, GroveFS provides no cross-instance failover; the control-plane instance additionally carries the placement table and control-plane tables, and moving it is a manual operation (`pg_dump` the tables + edit the registry's first line, see docs.html §24.7).
+  Boundaries (deliberately so): ① **one instance = one independent "metadata + content" domain** — `grovefs_refs.holders` has one ledger per instance (SQL transactions cannot cross databases), but fork/graft refusing cross-instance pairs guarantees **the ledger is complete for every sharing it can see** (same transaction as the tree write), so each instance must have its own data-server; ② capacity formula: `Σ instances (max_connections − ops headroom) / (write floor + read floor)` (default tier `/ 12`) simultaneously live views — **a second database on the same cluster buys no capacity** (`max_connections` is per cluster process); real scale-out is separate PG processes/hosts; ③ the "base view deletes a file and references dangle" problem does not exist (derived/alias/fork place with their base on the same instance; cross-instance refusal comes first); ④ **high availability is per-instance**: streaming replication / PITR configured independently per instance, GroveFS provides no cross-instance failover; the control-plane instance additionally carries the placement table and control-plane tables, and moving it is a manual operation (`pg_dump` the tables + edit the registry's first line, see docs/docs.md §24.7).
 
   **Relocation: moving an existing view to another instance (`view move`)** — placement is chosen automatically only at creation; after the fact, use this command:
 
@@ -2523,7 +2523,7 @@ sudo systemctl enable --now grove-meta-server grove-web
 ssh -L 8787:127.0.0.1:8787 10.0.0.5          # then open http://127.0.0.1:8787/ from your own workstation
 ```
 
-Both secrets are root-owned 0600: `web-owner.pw` is read once and only while the accounts table is **empty** (editing that file afterwards changes no password — `grovefs web account passwd` is the verb that changes one), and `control.key` is the gateway's governance credential (revoking it takes the whole console dark, while mounts and every other CLI path keep working). Open the governance port to the **intranet** only per §11.6 — or keep it on `127.0.0.1` and run the proxy and the gateway on the same host; the full reverse-proxy + TLS units and nginx config are in `docs/deploy.html`.
+Both secrets are root-owned 0600: `web-owner.pw` is read once and only while the accounts table is **empty** (editing that file afterwards changes no password — `grovefs web account passwd` is the verb that changes one), and `control.key` is the gateway's governance credential (revoking it takes the whole console dark, while mounts and every other CLI path keep working). Open the governance port to the **intranet** only per §11.6 — or keep it on `127.0.0.1` and run the proxy and the gateway on the same host; the full reverse-proxy + TLS units and nginx config are in `docs/deploy.md`.
 
 
 The topology can also carry a third resident daemon, the **mount-bootstrap manager** (§4.2): consulted once at mount time, never on any IO path; `join.key` and `roster.key` are minted on first `serve` under `<state-dir>/manager/` (0600) — the former is handed to servers' `--register-with`, the latter to clients' `mount --manager` to verify the roster. Its outage never moves a live mount; it only makes NEW mounts fail-closed:
@@ -2856,7 +2856,7 @@ HA topology rolling upgrade (writes uninterrupted, except the instant of switcho
 - The most common third case is actually an accident: **bypassing the mount to `rm meta/<view>/<view>.db` directly doesn't trigger a backend delete**, objects stay forever in `blocks/` (the reference ledger only overestimates, never wrongly deletes, so it only takes space, loses no data); the reclaim ledger can be reset with `grovefs refs --meta-dir D rebuild`. After resetting, run `grovefs gc --meta-dir D` again and these pages change from `ledger-held` to orphans, only then does `--apply` reclaim them; without rebuilding, `gc` conservatively never deletes.
 - SQLite view-DB reclamation is handled inside the engine (lock-table transaction reclamation, hardlink refcount GC); in PG mode it's handed to VACUUM.
 
-**When objects are lost / the data source is wrong, which commands speak up** (ops quick reference; full output and causes in docs.html §11.5):
+**When objects are lost / the data source is wrong, which commands speak up** (ops quick reference; full output and causes in docs/docs.md §11.5):
 
 | Situation | Command / path | Does it speak up? |
 | --- | --- | --- |
@@ -3564,7 +3564,7 @@ Four landable approaches exist:
 - **splice/zero-copy read-back** — the local `LocalBackend`'s large-block read-back has no zero-copy channel. Reason: the fuser 0.18 currently depended on has only `writev` on the reply side (copying a userspace buffer into `/dev/fuse`), `ReplyData` only takes `&[u8]`, no `splice`/`sendfile`/`vmsplice` entry — to do it would require forking fuser to take over the pipe ourselves. The measured gain ceiling doesn't cover this complexity and risk: warm 64MiB read 1318MB/s vs same-disk native ext4 1402MB/s (a ~6% gap), cold 1GiB read 2.02s ≈ ext4 2.00s (a ~1% gap, disk-speed dominated), and remote/striped backends gain nothing; compounded by page-cache consistency and `--no-cache` strong-consistency mount correctness risks. So not done, kept as negative space.
 - per-directory enforced permissions — directory-level permissions unimplemented (`--layout` can do directory-level display pruning, but as noted it doesn't constitute enforced isolation).
 
-**Documentation convention** (README / USAGE / docs.html share one rule): state only the current version's behavior — don't write removed parameters, environment variables or switches, don't do before/after version comparisons or historical baseline numbers, don't write change-narration like "added / now supports / consistent with the old version / fell back to old behavior" (evolution history belongs in git commit records). Real fallback semantics within the current version, and the unimplemented list above, are not in this category and are kept as normal.
+**Documentation convention** (README / USAGE / docs/docs.md share one rule): state only the current version's behavior — don't write removed parameters, environment variables or switches, don't do before/after version comparisons or historical baseline numbers, don't write change-narration like "added / now supports / consistent with the old version / fell back to old behavior" (evolution history belongs in git commit records). Real fallback semantics within the current version, and the unimplemented list above, are not in this category and are kept as normal.
 
 ---
 
@@ -4228,7 +4228,7 @@ Why it's designed this way (each point mapping to §4.1, §5, §5.5, §10, §15.
 - **Throughput-first durability tiers**: the SQLite write connection's `wal_autocheckpoint=0` + a background checkpoint thread move sync stalls off the write hot path (§10 measured max 125ms→33ms); replication defaults to async (RPO≈500ms), `--sync-repl` explicitly trades for RPO=0 (cost: one control-channel RTT + one `VACUUM INTO` fsync, degrading honestly on timeout rather than misreporting, §5.5) — every tier states its cost.
 - **The PG backend doesn't support native HA**: the in-house HA relies on SQLite file-level snapshots, a remote db has no manageable local snapshot path, so it's refused by name — an honest boundary (§15.9), not a bug; a PG deployment hands replicas and recovery to PG itself (streaming replication / PITR). Zero-copy directory ingest `grovefs import` runs on all three tiers (§15.10); in-place `gc --data-dir` remains SQLite-specific and its remote form is `gc --data-servers`. `fork`/`graft`/`view export`/`import --as-fork` all work on both tiers (each copying the whole tree in its own storage, evidenced by `forksrv`/`xfer`).
 
-Development reference: `src/` (10 main modules + `remote/` + `backend/`), protocol constants centralized in `src/remote/proto.rs`, telemetry in `src/stats.rs` (report grouping and phase names defer to the code), full-board regression entry `.build-bin/run_all.sh`. This section's content has a layered counterpart in the web docs.html under "§18 Internal mechanism and extension development / §19 Performance-tuning methodology".
+Development reference: `src/` (10 main modules + `remote/` + `backend/`), protocol constants centralized in `src/remote/proto.rs`, telemetry in `src/stats.rs` (report grouping and phase names defer to the code), full-board regression entry `.build-bin/run_all.sh`. This section's content has a layered counterpart in the full docs/docs.md under "§18 Internal mechanism and extension development / §19 Performance-tuning methodology".
 
 ---
 

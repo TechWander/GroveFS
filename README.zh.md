@@ -13,7 +13,7 @@
 [![GitHub stars](https://img.shields.io/github/stars/TechWander/GroveFS?style=social)](https://github.com/TechWander/GroveFS/stargazers)
 [![Gitee stars](https://img.shields.io/gitee/stars/techwanderer/grovefs?style=social)](https://gitee.com/techwanderer/grovefs/stargazers)
 
-[English](README.md) · [使用手册](USAGE.md) · [部署指南](docs/deploy.html) · [更新记录](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md) · [Releases](https://github.com/TechWander/GroveFS/releases)
+[English](README.md) · [使用手册](USAGE.md) · [完整手册](docs/docs.md) · [部署指南](docs/deploy.md) · [更新记录](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md) · [Releases](https://github.com/TechWander/GroveFS/releases)
 
 > **给 AI Agent 和多租户应用一棵真正隔离、可以像本地目录一样使用的文件系统。**
 
@@ -473,7 +473,7 @@ MCP 固定暴露 10 个控制面工具，只操作视图定义与元数据，不
 
 ### 单机开发
 
-最快路径就是上面的快速上手：四个进程同机、回环地址、内嵌 SQLite，无需外部数据库。完整步骤见 [USAGE.md](USAGE.md) 或 [docs/deploy.html#s11](docs/deploy.html#s11)。
+最快路径就是上面的快速上手：四个进程同机、回环地址、内嵌 SQLite，无需外部数据库。完整步骤见 [USAGE.md](USAGE.md) 或 [部署指南 §1.1](docs/deploy.md#11-本机部署（四进程同机，最小集群）)。
 
 ### Docker 镜像
 
@@ -676,7 +676,7 @@ grovefs mount --view team --mountpoint /mnt/team \
 - PostgreSQL 下视图名不得超过 25 字节。
 - PostgreSQL 备份覆盖元数据与控制面；data-server 的 `blocks/` 字节仍需单独备份与恢复。
 - GroveFS 原生 `--role` / `--peer` / `--witness` 与 PostgreSQL 后端互斥；HA、备份和 PITR 交给 PostgreSQL。
-- 多 meta-server 分片使用共享 PostgreSQL 控制面、`--shard-ring` 和 `--shard-id`；客户端不需要任何分片参数。完整示例见 [docs/deploy.html#s15](docs/deploy.html#s15)。
+- 多 meta-server 分片使用共享 PostgreSQL 控制面、`--shard-ring` 和 `--shard-id`；客户端不需要任何分片参数。完整示例见 [部署指南 §1.5](docs/deploy.md#15-多-meta-server-分片（三套部署之上的正交变体）)。
 - 连接串和 token 不要写进命令行或提交进仓库；使用权限受限的环境文件或 secret manager。
 
 ### 生产环境检查清单

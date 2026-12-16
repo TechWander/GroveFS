@@ -360,7 +360,7 @@ fn check_note(note: Option<&str>) -> Result<(), String> {
 /// a key's deadline (`expires_from_ttl` below, measured FORWARD from now) and
 /// an audit retention window (`cutoff_from_age`, measured BACKWARD from now).
 /// `None` means "never". The refusal text keeps saying `bad ttl` verbatim —
-/// README/USAGE/docs.html quote it character for character as CLI output.
+/// README/USAGE/docs.md quote it character for character as CLI output.
 pub fn duration_secs(ttl: &str) -> Result<Option<i64>, String> {
     let t = ttl.trim().to_lowercase();
     if t.is_empty() || t == "never" || t == "none" || t == "0" {

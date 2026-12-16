@@ -13,7 +13,7 @@
 [![GitHub stars](https://img.shields.io/github/stars/TechWander/GroveFS?style=social)](https://github.com/TechWander/GroveFS/stargazers)
 [![Gitee stars](https://img.shields.io/gitee/stars/techwanderer/grovefs?style=social)](https://gitee.com/techwanderer/grovefs/stargazers)
 
-[中文](README.zh.md) · [User Guide](USAGE.en.md) · [Deployment Guide](docs/deploy.html) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Releases](https://github.com/TechWander/GroveFS/releases)
+[中文](README.zh.md) · [User Guide](USAGE.en.md) · [Full Manual](docs/docs.en.md) · [Deployment Guide](docs/deploy.en.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Releases](https://github.com/TechWander/GroveFS/releases)
 
 > **A genuinely isolated filesystem for AI agents and multi-tenant applications, mounted like a local directory.**
 
@@ -473,7 +473,7 @@ All three deployment tiers share the same client protocol and mount command. The
 
 ### Single-host development
 
-The quick start above is the shortest path: four processes on one host, loopback addresses, and embedded SQLite with no external database. See the [User Guide](USAGE.en.md) or [docs/deploy.html#s11](docs/deploy.html#s11) for the full walkthrough.
+The quick start above is the shortest path: four processes on one host, loopback addresses, and embedded SQLite with no external database. See the [User Guide](USAGE.en.md) or [Deployment Guide §1.1](docs/deploy.en.md#11-local-deployment-four-processes-on-one-machine-the-minimal-cluster) for the full walkthrough.
 
 ### Docker image
 
@@ -676,7 +676,7 @@ Notes:
 - In PostgreSQL mode, view names are limited to 25 bytes.
 - PostgreSQL backups cover metadata and the control plane; data-server `blocks/` bytes still need separate backup and recovery.
 - GroveFS-native `--role` / `--peer` / `--witness` options are mutually exclusive with the PostgreSQL backend; HA, backups, and PITR belong to PostgreSQL.
-- Multi-meta-server sharding uses a shared PostgreSQL control plane plus `--shard-ring` and `--shard-id`; clients need no sharding flags. See [docs/deploy.html#s15](docs/deploy.html#s15) for the full example.
+- Multi-meta-server sharding uses a shared PostgreSQL control plane plus `--shard-ring` and `--shard-id`; clients need no sharding flags. See [Deployment Guide §1.5](docs/deploy.en.md#15-multiple-sharded-meta-servers-an-orthogonal-variant-on-top-of-the-three-deployments) for the full example.
 - Never put connection strings or tokens in command lines or commit them to the repository; use restricted environment files or a secret manager.
 
 ### Production checklist

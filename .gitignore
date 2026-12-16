@@ -93,11 +93,15 @@
 # their captured reports. Rebuilt by re-running the recipes inside it.
 /.sfa/
 
-# Regenerable docs.html backups left behind by in-place rewrites.
+# Regenerable doc backups left behind by in-place rewrites (the HTML pair is
+# gone from the tree, but a stray local copy of either format stays ignored).
 /docs-original.html
 /docs.html.bak.*
+/docs.md.bak.*
+/docs/docs.md.bak.*
+/docs/deploy.md.bak.*
 
-# Ad-hoc browser screenshots taken while verifying docs.html rendering; they
+# Ad-hoc browser screenshots taken while verifying the doc pages render; they
 # document nothing the page itself doesn't, so they never belong in a commit.
 /preview_top.png
 /.build-bin/docshot_*.png

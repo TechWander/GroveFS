@@ -44,7 +44,7 @@ RENAIL_SELFTEST = "--renail-selftest" in sys.argv
 argv = [a for a in sys.argv[1:] if not a.startswith("--")]
 ROOT = argv[0] if argv else "."
 FILES = ["README.md", "README.zh.md", "USAGE.md", "USAGE.en.md",
-         "docs/docs.html", "docs/deploy.html"]
+         "docs/docs.md", "docs/docs.en.md", "docs/deploy.md", "docs/deploy.en.md"]
 
 def is_run(d):
     return os.path.isdir(d) and any(f.endswith(".log") for f in os.listdir(d))

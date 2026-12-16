@@ -2,9 +2,9 @@
 
 | 项 | 内容 |
 | --- | --- |
-| 状态 | 已实施（2026-11-29）。关掉 ADR-0009 §6 第一条点名留下的「fd 撞满时能否优雅拒绝仍未复测」，并把 docs.html §5.4 警告框里那两句（「撞满时服务端**崩溃退出**而非优雅拒绝（已知边界）」「那**尚未复测**」）换成实测陈述 |
+| 状态 | 已实施（2026-11-29）。关掉 ADR-0009 §6 第一条点名留下的「fd 撞满时能否优雅拒绝仍未复测」，并把 docs.md §5.4 警告框里那两句（「撞满时服务端**崩溃退出**而非优雅拒绝（已知边界）」「那**尚未复测**」）换成实测陈述 |
 | 日期 | 2026-11-29 |
-| 前序 | `LimitNOFILE=65535` 是运维侧的修法，docs.html §5.4 早已写明；本份管的是**修法没生效时**服务端该是什么形状。ADR-0009 关掉的是一帧内 panic 放大成平面故障那条路，与「资源预算花完」不是一件东西：前者的失败在应用里，后者的失败在 `accept` 之前，应用连出错的机会都没有 |
+| 前序 | `LimitNOFILE=65535` 是运维侧的修法，docs.md §5.4 早已写明；本份管的是**修法没生效时**服务端该是什么形状。ADR-0009 关掉的是一帧内 panic 放大成平面故障那条路，与「资源预算花完」不是一件东西：前者的失败在应用里，后者的失败在 `accept` 之前，应用连出错的机会都没有 |
 | 实现 | `src/remote/meta/server_ext.rs`（手法归属地：`FD_REFUSALS`/`SPAWN_REFUSALS` 两枚计数、`RESERVE` + `claim_reserve`/`refill_reserve`、`accept_window`、`rst`、`over_fd_limit`、`refuse_over_limit`、`spawn_conn`、`handle_meta_conn` 的 `try_clone` 分支、`store.info` 的 `fdRefusals`/`spawnRefusals`、`mod refusal_tests` 3 条单测）、`src/remote/meta/epoll.rs`（`accept` 的 `EMFILE`/`ENFILE` 分支、`reject_over_limit`、`Conn::force_close` 复用 `rst`）、`tests/fd_pressure.rs`（两面各一条，进门禁）、`tests/conn_churn.rs`（`#[ignore]` 的连接成本参照列） |
 | 验收 | `tests/fd_pressure.rs` 两条按面各钉五段期望（进程活着 / 已建立连接仍应答 / 撞墙后必须是**有界的明确失败** / 释放 fd 后恢复 / 每笔拒绝留一行日志且最大序号==行数），另加 `server_ext::refusal_tests` 3 条单测：默认档 **344 → 347**、`--features treedb` 档 **357 → 360**，两档当轮全绿。整板与 `doccheck` 读数见 §5 末 |
 
@@ -27,7 +27,7 @@
 
 三条结论：
 
-1. **进程不退**（`alive=true`，两面都是）。docs.html 那句「崩溃退出」在本项的现场测不出来，因为它不成立。那句断言当时的现场没有留下是哪一面、哪一条路径的证据（同一句里给的是 meta-server ≈180 / data-server ≈470 两个数），本轮只在 meta-server 两面上测；data-server 的 fd 撞满未测（6.5）。
+1. **进程不退**（`alive=true`，两面都是）。docs.md 那句「崩溃退出」在本项的现场测不出来，因为它不成立。那句断言当时的现场没有留下是哪一面、哪一条路径的证据（同一句里给的是 meta-server ≈180 / data-server ≈470 两个数），本轮只在 meta-server 两面上测；data-server 的 fd 撞满未测（6.5）。
 2. **默认面的真实形状是永久静默挂起**：内核已经替应用做完三次握手，连接停在 backlog 里电平触发地可读；不取出来既不进展也不报错，客户端唯一的信号是超时。5.2 s 撞墙 vs 0.9 s 撞墙，差的就是这一笔超时预算。
 3. **线程面的 reset 不算承诺**：形状碰巧对，但没有任何一处说出原因，运维只能从「客户端连不上」反推——本项要消灭的正是这种反推。
 

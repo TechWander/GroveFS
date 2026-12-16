@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- The two documentation pages are Markdown now, so they render natively on GitHub instead of
+  needing a download-and-open step: `docs/docs.html` -> `docs/docs.md` (Chinese) plus
+  `docs/docs.en.md` (English), and `docs/deploy.html` -> `docs/deploy.md` plus
+  `docs/deploy.en.md`. Every chapter heading, code block, table, list and cross-reference is
+  carried over (in-page `#anchor` links became GitHub heading slugs); what the format cannot
+  express — the sidebar, the theme toggle, the inline CSS and JS — is gone with it. Repository-wide
+  references (both READMEs, both USAGE guides, `CONTRIBUTING.md`, the ADRs, `src/` doc comments,
+  the skills and CI) point at the Markdown pages, and the structural check is now
+  `skills/grovefs-docs/scripts/mdcheck.py` (fence balance + heading anchors + broken links +
+  leftover `.html` references) where `htmlcheck.py` used to balance tags.
+
 ## [2.0.1] - 2026-12-13
 
 ### Changed

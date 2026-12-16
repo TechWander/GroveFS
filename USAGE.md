@@ -64,7 +64,7 @@
 | token / API key | token 是集群准入门(一串共享口令);API key 是逐调用方、可撤销、可绑定视图/只读的凭据(§3.5.1) |
 | 治理面 / 挂载面 | 治理面 = `grovefs mcp` 的视图定义管理接口;挂载面 = FUSE 客户端到 meta/data 的连接——两门独立,scope 互不相通(§6) |
 
-> 还没建立"FUSE/挂载/对象存储"心智模型的读者,网页版 docs.html 的「§0 零基础预备知识」(六个关键词、需要/不需要会什么、硬件最低要求)建议先读。
+> 还没建立"FUSE/挂载/对象存储"心智模型的读者,完整手册 docs/docs.md 的「§0 零基础预备知识」(六个关键词、需要/不需要会什么、硬件最低要求)建议先读。
 
 ### 常用参数:先说它管什么,再看怎么写
 
@@ -318,7 +318,7 @@ error: view 'nosuch' does not exist on this meta-server (sqlite): no tree and no
 
 > “能不能写内容”是硬契约:派生挂载在客户端就是只读挂载;fork 的结构操作放行,`write`/`truncate` 由客户端回 `EROFS`。服务端对派生名的写意图另有 `EPERM` 门禁,绕过客户端也写不进去。**派生/别名/fork 都不是安全边界**——能挂基名的人仍看到全树;硬隔离用独立视图 + token/API key(§6)。
 
-**写不进去时,在哪一步报错**(运维排错速查;逐 `open` 探针回显与成因见 docs.html §12):
+**写不进去时,在哪一步报错**(运维排错速查;逐 `open` 探针回显与成因见 docs/docs.md §12):
 
 | 形态 | 结构写<br>mkdir/rename/unlink | 内容写·截断类<br>`O_TRUNC`/`truncate` | 内容写·追加/普通写<br>`O_WRONLY`/`O_APPEND` 的 `write()` | shell `>>` 追加观感 |
 | --- | --- | --- | --- | --- |
@@ -1537,7 +1537,7 @@ grovefs web: management console on http://127.0.0.1:15687/
   sessions      : 8h idle window, 4 worker thread(s)
 ```
 
-浏览器打开那个地址即可;远程主机上就用 SSH 隧道(`ssh -L 8787:127.0.0.1:15687 store-host`)或前置反代(§11、`docs/deploy.html`)。
+浏览器打开那个地址即可;远程主机上就用 SSH 隧道(`ssh -L 8787:127.0.0.1:15687 store-host`)或前置反代(§11、`docs/deploy.md`)。
 
 **建号与授权**——账号可以先只建号,`grant add` 才是给它划地方;授权的对象是**基视图**,不是叶子:
 
@@ -1884,7 +1884,7 @@ HMAC 是对称的——能验签的客户端也能签,这条强度上限、被 D
    └─ views/*.layout        仅 flat 布局填充:派生/别名/fork 定义(派生=`base <B>` 行+规则行;别名=单行 `alias <R>`;fork=单行 `fork <B>`(三种行可写在文件任意位置,注释/空行跳过));nested 默认下这些定义改落在各自基目录内,此目录通常为空,读取一律扫描整个 meta/
 ```
 
-- **逐字段释义**:`node` 的 13 个字段(含 `ino` 与 `id` 的分工、`mode` 只存权限位、时间是秒)、`ctrl.epoch`、`locks` 的 9 个字段(租约与 `sid` 续约)、`refs.holders` 的计数口径、以及 4 个索引各自支撑的读路径,见网页版 `docs.html` §8.1.1(含真实 `sqlite3` 查询回显);本节只给一屏速查。
+- **逐字段释义**:`node` 的 13 个字段(含 `ino` 与 `id` 的分工、`mode` 只存权限位、时间是秒)、`ctrl.epoch`、`locks` 的 9 个字段(租约与 `sid` 续约)、`refs.holders` 的计数口径、以及 4 个索引各自支撑的读路径,见完整手册 `docs/docs.md` §8.1.1(含真实 `sqlite3` 查询回显);本节只给一屏速查。
 - **名字解析链**:`mount --view X` → `M_OPEN(X)` → 服务端**扫描整个 `meta/`** 命中 X 的定义(nested 在基目录 `meta/<基>/bias_A.layout`/`meta/<基>/lens_D.layout`,fork 在自家树目录 `meta/<基>/X/X.layout`,flat 在 `meta/views/X.layout`):
   含 `base <B>` 行(派生) → 打开物理树 `meta/<B>/<B>.db`,把规则行套成 `LayoutMeta` 透镜,只读挂载;
   含 `alias <R>` 行 → 不套规则,名字直接落到真实树 `meta/<R>/<R>.db`,全树可写、真实名拒挂;
@@ -2174,13 +2174,13 @@ $Y meta-server --meta-store postgres://user:pw@10.0.0.9:5432/grovefs --listen 0.
 
   注册表把凭据留在文件里（不进 argv、不进 journal、不进库——放置表只存**名字**），并给每个实例一个稳定名字供放置表引用。注册表读不了 = fail-fast 拒绝启动，绝不静默降级；meta-server 启动横幅会打印 `N PG instance(s) [main, team1] — control plane on 'main'`（只有名字，没有 URI）。
 
-  **记录各存在哪里（全貌与逐表结构见 docs.html §24.2/§24.3）**：PG 档只有元数据入库——控制面实例（注册表首条，代码 `PgBook::control()`）独占 `grovefs_control.*`（`view_defs` / `api_keys` / `mcp_calls` / `view_placement` / `web_accounts` / `web_grants`）；每个实例（含控制面）各持一本 `grovefs_refs.holders` 账本，外加落在它上面的那些 `grovefs_v_<hex>` schema——每个物理树 schema 里就三张表：`node`（节点元数据，根行钉死 id=1）、`ctrl`（`epoch` + 五条连接池声明键 `POOL_CTRL_KEYS`，随 `view move` 一起搬）、`locks`（POSIX 记录锁），DDL 由 `ensure_schema` 在引擎 open 时幂等建立。schema 名 = `grovefs_v_` + 视图名原始字节的 lowercase hex（`schema_for`）：字符集收敛到 `[0-9a-f]`，无法用引号/点伪造（注入面在编码这一步就被掐掉），PG 63 字节标识符上限换算成视图名 ≤ 25 字节、超长点名拒绝。内容字节从不进 PG，仍逐 data-server 各存各的 `blocks/`；派生视图/别名不占 schema、不开引擎，连接成本为 0（计费口径是「活跃物理树 × 地板」）。
+  **记录各存在哪里（全貌与逐表结构见 docs/docs.md §24.2/§24.3）**：PG 档只有元数据入库——控制面实例（注册表首条，代码 `PgBook::control()`）独占 `grovefs_control.*`（`view_defs` / `api_keys` / `mcp_calls` / `view_placement` / `web_accounts` / `web_grants`）；每个实例（含控制面）各持一本 `grovefs_refs.holders` 账本，外加落在它上面的那些 `grovefs_v_<hex>` schema——每个物理树 schema 里就三张表：`node`（节点元数据，根行钉死 id=1）、`ctrl`（`epoch` + 五条连接池声明键 `POOL_CTRL_KEYS`，随 `view move` 一起搬）、`locks`（POSIX 记录锁），DDL 由 `ensure_schema` 在引擎 open 时幂等建立。schema 名 = `grovefs_v_` + 视图名原始字节的 lowercase hex（`schema_for`）：字符集收敛到 `[0-9a-f]`，无法用引号/点伪造（注入面在编码这一步就被掐掉），PG 63 字节标识符上限换算成视图名 ≤ 25 字节、超长点名拒绝。内容字节从不进 PG，仍逐 data-server 各存各的 `blocks/`；派生视图/别名不占 schema、不开引擎，连接成本为 0（计费口径是「活跃物理树 × 地板」）。
 
   **放置**：`view create` 自动选**放置数最少**的实例（并列取注册表顺序）；`view create --pg-instance team1` 显式钉住（管理台「新建基视图」的下拉做同一个决定，§3.5.3；`view move` 是另一个改写放置行的入口，见下）；fork 跟随基视图、`import` 自动放置、`view rm` 忘记放置行。放置表 `grovefs_control.view_placement` 在控制面实例上，`write`/`delete` 与控制面 DDL 同一把 advisory lock 序列化。**挂载怎么找到对库**：客户端永远只连 meta-server，不感知实例——meta-server 在 `M_OPEN` 时经放置表把视图解析到实例，由**服务端**向各实例扇出 PG 连接（所以担心的「都经一个服务的负载」只是元数据 RPC 负载，本来就是轻量路径；PG 连接不是经它中转的，是它替你选路）。视图→实例的解析顺序：放置行 → **扩容自愈**（无行但 schema 在控制面实例上 = 单实例升注册表前的旧视图，pin 回原库一次）→ 老哈希分片部署的 FNV-1a 回退（见 `probe_pg_shard.sh`）；控制面不可达时**拒绝而非猜**——猜错库会种下没人再找得到的 schema。单 URI 原样透传，一实例部署零额外查询。
 
   语义不变量：`view list` 跨实例合并；`refs --meta-store … rebuild` **逐实例重算后求和**（不再拒绝多实例）；服务端 `gc`（`gc.scan`/`gc.apply`）**跨实例并集扫描**，所有实例的账本与树都数完才判孤儿；fork/graft 的源与目标必须在同一实例（一条 `INSERT … SELECT` 跨不了库），不同实例会点名两个落点拒绝而不是连错服务器。给实例集合加一台机器**不影响**已放置视图的落点（放置行说了算），只影响新视图的均衡。
 
-  边界（刻意如此）：① **一个实例 = 一份独立的「元数据 + 内容」域**——`grovefs_refs.holders` 账本在每个实例里各有一本（SQL 事务不能跨库），但 fork/graft 拒绝跨实例对保证了**账本对它能看到的所有共享都是完备的**（与树写同事务），所以每实例必须配自己的 data-server；② 容量公式：`Σ实例 (max_connections − 运维余量) / (写地板 + 读地板)`（默认档即 `/ 12`）个同时存活视图——**同一集群建第二个库不提升容量**（`max_connections` 是 per cluster process），真实扩容是独立 PG 进程/主机；③ 基视图删文件后引用失效问题不存在（派生/别名/fork 与基同实例放置，跨实例拒绝在先）；④ **高可用按实例各管各的**：流复制 / PITR 逐实例独立配置，GroveFS 不做跨实例故障转移；控制面实例另承载放置表与控制面表，搬动它是手工操作（`pg_dump` 迁表 + 改注册表首行，见 docs.html §24.7）。
+  边界（刻意如此）：① **一个实例 = 一份独立的「元数据 + 内容」域**——`grovefs_refs.holders` 账本在每个实例里各有一本（SQL 事务不能跨库），但 fork/graft 拒绝跨实例对保证了**账本对它能看到的所有共享都是完备的**（与树写同事务），所以每实例必须配自己的 data-server；② 容量公式：`Σ实例 (max_connections − 运维余量) / (写地板 + 读地板)`（默认档即 `/ 12`）个同时存活视图——**同一集群建第二个库不提升容量**（`max_connections` 是 per cluster process），真实扩容是独立 PG 进程/主机；③ 基视图删文件后引用失效问题不存在（派生/别名/fork 与基同实例放置，跨实例拒绝在先）；④ **高可用按实例各管各的**：流复制 / PITR 逐实例独立配置，GroveFS 不做跨实例故障转移；控制面实例另承载放置表与控制面表，搬动它是手工操作（`pg_dump` 迁表 + 改注册表首行，见 docs/docs.md §24.7）。
 
   **切换机制：把已存在的视图搬到另一实例（`view move`）**——放置只在创建时自动选，事后调整用这条命令：
 
@@ -2542,7 +2542,7 @@ sudo systemctl enable --now grove-meta-server grove-web
 ssh -L 8787:127.0.0.1:8787 10.0.0.5          # 从自己的工作站开 http://127.0.0.1:8787/
 ```
 
-两面 secret 都是 root-owned 0600:`web-owner.pw` 只在账号表**为空**时被读一次(事后改这个文件不会改任何口令——`grovefs web account passwd` 才是改口令的动词),`control.key` 是网关的治理凭据(撤销它就整个管理台失联,而挂载与其他 CLI 不受影响)。治理口按 §11.6 只对**内网**开(或干脆只 `127.0.0.1`,让反代与网关同机);反代 + TLS 的完整单元与 nginx 配置见 `docs/deploy.html`。
+两面 secret 都是 root-owned 0600:`web-owner.pw` 只在账号表**为空**时被读一次(事后改这个文件不会改任何口令——`grovefs web account passwd` 才是改口令的动词),`control.key` 是网关的治理凭据(撤销它就整个管理台失联,而挂载与其他 CLI 不受影响)。治理口按 §11.6 只对**内网**开(或干脆只 `127.0.0.1`,让反代与网关同机);反代 + TLS 的完整单元与 nginx 配置见 `docs/deploy.md`。
 
 
 挂载拓扑里还可以多常驻一个**挂载引导节点**(§4.2):它只在挂载那一刻被问一次,不在任何 IO 路径上;`join.key` 与 `roster.key` 首次 `serve` 时铸在 `<state-dir>/manager/` 下(0600),分别递给服务端 `--register-with` 注册与客户机 `mount --manager` 验 roster。它宕机不动任何活挂载,只让**新**挂载 fail-closed:
@@ -2879,7 +2879,7 @@ HA 拓扑滚动升级(写不中断,切换瞬间除外):
 - 最常见的第三种其实是事故:**绕过挂载直接 `rm meta/<view>/<view>.db` 不会触发后端删除**,对象会永远留在 `blocks/` 里(引用账本只会高估不会误删,所以它只占空间、不丢数据);回收账本可用 `grovefs refs --meta-dir D rebuild` 归位。归位后再跑一次 `grovefs gc --meta-dir D`,这些页会从 `ledger-held` 变成孤儿,`--apply` 才会回收;不重建则 `gc` 一直保守地不删。
 - SQLite 视图库的回收在引擎内部处理(锁表事务回收、hardlink refcount GC);PG 模式下交给 VACUUM。
 
-**对象丢失 / 数据源不对时,各命令会不会出声**(运维速查;完整回显与成因见 docs.html §11.5):
+**对象丢失 / 数据源不对时,各命令会不会出声**(运维速查;完整回显与成因见 docs/docs.md §11.5):
 
 | 情形 | 命令 / 路径 | 会出声吗 |
 | --- | --- | --- |
@@ -3587,7 +3587,7 @@ GC 语义(源码保证):对象只在**最后一个引用它的目录项**消失�
 - **splice/zero-copy 读回**——本机 `LocalBackend` 的大块读回没有零拷贝通道。原因:当前依赖的 fuser 0.18 回复面只有 `writev`(把用户态缓冲拷进 `/dev/fuse`),`ReplyData` 只收 `&[u8]`,无 `splice`/`sendfile`/`vmsplice` 入口——要做必须 fork fuser 自己接管管道。实测收益上限不够覆盖这份复杂度与风险:warm 64MiB 读 1318MB/s vs 同盘 ext4 原生 1402MB/s(差距 ~6%),cold 1GiB 读 2.02s ≈ ext4 2.00s(差距 ~1%,受盘速主导),且远程/条带后端完全不受益;叠加页缓存一致性与 `--no-cache` 强一致挂载的正确性风险。故不做,保留为负空间。
 - per-directory 强制权限——目录级权限未实现(`--layout` 可做目录级显示裁剪,但如上述不构成强制隔离)。
 
-**文档口径**(README / USAGE / docs.html 共用一条规矩):只陈述当前版本的行为——不写已移除的参数、环境变量或开关,不做版本前后对比与历史基线数字,不写「新增了 / 现已支持 / 与旧版一致 / 退回旧行为」这类变更叙述(演变史归 git 提交记录)。当前版本内的真实回退语义、上面这份未实现清单不在此列,照常保留。
+**文档口径**(README / USAGE / docs/docs.md 共用一条规矩):只陈述当前版本的行为——不写已移除的参数、环境变量或开关,不做版本前后对比与历史基线数字,不写「新增了 / 现已支持 / 与旧版一致 / 退回旧行为」这类变更叙述(演变史归 git 提交记录)。当前版本内的真实回退语义、上面这份未实现清单不在此列,照常保留。
 
 ---
 
@@ -4257,7 +4257,7 @@ grovefs view --control-server 192.168.1.10:50111 --api-key '<id>:<secret>' list 
 - **吞吐优先的耐久性档位**:SQLite 写连接 `wal_autocheckpoint=0` + 后台 checkpoint 线程把同步停顿移出写热路径(§10 实测 max 125ms→33ms);复制默认 async(RPO≈500ms),`--sync-repl` 显式换 RPO=0(代价一个控制通道 RTT + 一次 `VACUUM INTO` fsync,超时诚实降级不谎报,§5.5)——每一档都写明代价。
 - **PG 后端不支持原生 HA**:自研 HA 靠 SQLite 文件级快照,远程库没有可纳管的本地快照路径,按名拒绝——诚实边界(§15.9),不是 bug;PG 侧的可用性与恢复交给 PG 自身(流复制 / PITR)。目录零拷贝入库 `grovefs import` 三档均可用(§15.10),就地 `gc --data-dir` 则仍是 SQLite 专有,远程形态是 `gc --data-servers`。`fork`/`graft`/`view export`/`import --as-fork` 两档均可用(各在自己的存储里整树复制,`forksrv`/`xfer` 实证)。
 
-开发参考:`src/`(主模块 10 个 + `remote/` + `backend/`)、协议常量集中于 `src/remote/proto.rs`、遥测在 `src/stats.rs`(报告分组与阶段名以代码为准)、全板回归入口 `.build-bin/run_all.sh`。本节内容在网页版 docs.html 「§18 内部机制与扩展开发 / §19 性能调优方法论」有对应的分层版。
+开发参考:`src/`(主模块 10 个 + `remote/` + `backend/`)、协议常量集中于 `src/remote/proto.rs`、遥测在 `src/stats.rs`(报告分组与阶段名以代码为准)、全板回归入口 `.build-bin/run_all.sh`。本节内容在完整手册 docs/docs.md 「§18 内部机制与扩展开发 / §19 性能调优方法论」有对应的分层版。
 
 ---
 

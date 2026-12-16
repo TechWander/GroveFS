@@ -49,8 +49,8 @@ jobs:
       - name: Check mount examples
         run: python3 skills/grovefs-docs/scripts/mountcheck.py .
 
-      - name: Check HTML documentation
-        run: python3 skills/grovefs-docs/scripts/htmlcheck.py docs/docs.html docs/deploy.html
+      - name: Check Markdown documentation structure
+        run: python3 skills/grovefs-docs/scripts/mdcheck.py
 
   docker:
     name: Docker image

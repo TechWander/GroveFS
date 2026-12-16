@@ -35,13 +35,13 @@
 | 可观测 | 内容 | 钉它的地方 |
 | --- | --- | --- |
 | 无坐标挂载 | 退出码 **1**，不 attach 任何东西，且在 daemonize **之前**打印——operator 在自己的终端上看到它，而不是在没人 tail 的日志里 | `test_config.sh` §7 |
-| 拒绝文案 | `NO_COORDINATES` 整段（`src/main.rs`），USAGE 中英各两处 + `docs/deploy.html` 逐字引用。落地当时文案给出两条出路（两个地址 / `--manager` + `--roster-key-file`）；**后续修订后只剩一条**：`--manager` + `--roster-key-file`，手敲坐标的出路已删除 | 同上（`grep -qF`） |
+| 拒绝文案 | `NO_COORDINATES` 整段（`src/main.rs`），USAGE 中英各两处 + `docs/deploy.md` 逐字引用。落地当时文案给出两条出路（两个地址 / `--manager` + `--roster-key-file`）；**后续修订后只剩一条**：`--manager` + `--roster-key-file`，手敲坐标的出路已删除 | 同上（`grep -qF`） |
 | 半个拓扑 | 落地当时只给一个手敲坐标（`--meta-server` 或 `--data-servers`）也拒：**半个拓扑不是拓扑**；**后续修订**后手敲坐标整体不存在，拒的是「没给 `--manager`/`GROVEFS_MANAGER` 或 `--roster-key-file`」 | 同上 |
 | `grovefs init` | 已不是子命令：clap 报 `unrecognized subcommand 'init'`，退出码 **2** | 手工核验；`grovefs --help` 的子命令清单里没有它 |
 | 建树入口 | `grovefs view --meta-dir D create --view V [--manifest M]`，其中 `D` 是 meta-server 的根 | 全套件共用 |
 | 挂载横幅 | `mounting view 'x' at /mnt (fully remote: no local store)` | `test_config.sh` §7 |
 | 零足迹 | 给了 `--home` 的挂载不创建 `<home>`、不创建 `<home>/meta`，被删掉的正是那句无条件 `create_dir_all` | 同上 |
-| 服务端通告 | `meta-server` 启动即声明「视图必须显式创建，`M_OPEN` 拒无树无名」，绝不自动建空树。引用面核实过：横幅**逐字**贴在 USAGE 中英各五处；README 中英、`docs.html`、`deploy.html` 贴的是同源的 `M_OPEN` 拒绝文案，两者共享 `views are created explicitly` 子句——不是一句话被六份文档逐字引用 | `metasrv` §1 钉横幅逐字；`viewrm` 钉 `M_OPEN` 拒绝（`does not exist on this meta-server`） |
+| 服务端通告 | `meta-server` 启动即声明「视图必须显式创建，`M_OPEN` 拒无树无名」，绝不自动建空树。引用面核实过：横幅**逐字**贴在 USAGE 中英各五处；README 中英、`docs.md`、`deploy.md` 贴的是同源的 `M_OPEN` 拒绝文案，两者共享 `views are created explicitly` 子句——不是一句话被六份文档逐字引用 | `metasrv` §1 钉横幅逐字；`viewrm` 钉 `M_OPEN` 拒绝（`does not exist on this meta-server`） |
 
 ## 4. 迁移是怎么做的（平价证明）
 
